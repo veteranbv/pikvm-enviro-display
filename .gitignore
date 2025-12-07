@@ -1,0 +1,21 @@
+# User config (contains secrets)
+src/config.py
+
+# Local deployment notes
+DEPLOYMENT.local.md
+
+# MicroPython
+__pycache__/
+*.pyc
+*.mpy
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
