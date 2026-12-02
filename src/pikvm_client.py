@@ -1,0 +1,557 @@
+"""
+Shared core client for PiKVM Pico W displays (MicroPython >= 1.25).
+
+Provides:
+- WiFi connection with automatic reconnect
+- NTP clock synchronization (required for TLS certificate validity checks)
+- Verified HTTPS client (ssl.SSLContext + DER CA bundle, zero socket leaks)
+- PiKVM /api/switch polling and port/LED control (auto-detects port count)
+- Optional remote config JSON pull with local flash cache
+- Optional SHA-256 verified pull-based OTA with atomic staging and rollback
+- Optional Uptime Kuma (or generic HTTPS) push heartbeat
+"""
+
+import gc
+import hashlib
+import json
+import machine
+import network
+import ntptime
+import os
+import socket
+import ssl
+import time
+import ubinascii
+
+PENDING_FILE = ".ota_pending"
+REMOTE_CONFIG_CACHE = "remote_config.json"
+OTA_ALLOWED_FILES = ("main.py", "pikvm_client.py", "boot.py")
+DEFAULT_NTP_SERVERS = ("time.cloudflare.com", "time.google.com", "pool.ntp.org")
+
+
+def _exists(path):
+    try:
+        os.stat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _feed(wdt_cb):
+    if wdt_cb is not None:
+        wdt_cb()
+
+
+def _parse_url(url):
+    """Parse http(s)://host[:port]/path into (scheme, host, port, path)."""
+    if url.startswith("https://"):
+        scheme = "https"
+        rest = url[8:]
+        default_port = 443
+    elif url.startswith("http://"):
+        scheme = "http"
+        rest = url[7:]
+        default_port = 80
+    else:
+        raise ValueError("Unsupported URL scheme: " + url)
+
+    slash = rest.find("/")
+    if slash == -1:
+        hostport = rest
+        path = "/"
+    else:
+        hostport = rest[:slash]
+        path = rest[slash:]
+
+    colon = hostport.find(":")
+    if colon != -1:
+        host = hostport[:colon]
+        port = int(hostport[colon + 1:])
+    else:
+        host = hostport
+        port = default_port
+
+    return scheme, host, port, path
+
+
+def _url_encode_value(value):
+    """Minimal percent-encoder for query parameter values."""
+    safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
+    out = []
+    for ch in str(value):
+        if ch in safe:
+            out.append(ch)
+        else:
+            for b in ch.encode("utf-8"):
+                out.append("%%%02X" % b)
+    return "".join(out)
+
+
+def _load_ssl_context(verify, ca_file):
+    """Build an SSLContext. Fail closed if verify=True and CA file is missing."""
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    if verify:
+        if not ca_file or not _exists(ca_file):
+            raise OSError("TLS verification enabled but CA file missing: " + str(ca_file))
+        with open(ca_file, "rb") as f:
+            ca_der = f.read()
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cadata=ca_der)
+    else:
+        ctx.verify_mode = ssl.CERT_NONE
+    return ctx
+
+
+class PiKVMClient:
+    """Manages WiFi, NTP, verified TLS, PiKVM API, remote config, OTA, and heartbeats."""
+
+    def __init__(self, config, version, wdt_cb=None):
+        self.config = config
+        self.version = version
+        self.wdt_cb = wdt_cb
+        self.wlan = network.WLAN(network.STA_IF)
+        self.last_ntp_ms = None
+        self.total_ports = getattr(config, "TOTAL_PORTS", 8)
+        self.server_ips = self._normalize_server_ips(getattr(config, "SERVER_IPS", {}))
+        self.poll_interval_ms = getattr(config, "POLL_INTERVAL_MS", 2000)
+        self._load_cached_remote_config()
+
+    @staticmethod
+    def _normalize_server_ips(raw):
+        out = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                try:
+                    out[int(k)] = str(v)
+                except (ValueError, TypeError):
+                    pass
+        return out
+
+    def _load_cached_remote_config(self):
+        if not _exists(REMOTE_CONFIG_CACHE):
+            return
+        try:
+            with open(REMOTE_CONFIG_CACHE, "r") as f:
+                data = json.load(f)
+            self._apply_remote_config(data)
+            print("[CFG] Loaded cached remote config")
+        except Exception as e:
+            print("[CFG] Cache load error:", e)
+
+    def _apply_remote_config(self, data):
+        if not isinstance(data, dict):
+            return
+        if "server_ips" in data and isinstance(data["server_ips"], dict):
+            self.server_ips = self._normalize_server_ips(data["server_ips"])
+        if "poll_interval_ms" in data:
+            try:
+                val = int(data["poll_interval_ms"])
+                if 500 <= val <= 60000:
+                    self.poll_interval_ms = val
+            except (ValueError, TypeError):
+                pass
+
+    # --- WiFi & NTP ---
+
+    def ensure_wifi(self, max_attempts=20):
+        """Ensure WiFi is connected, reconnecting automatically if dropped."""
+        if self.wlan.isconnected():
+            return True
+
+        hostname = getattr(self.config, "HOSTNAME", None)
+        if hostname:
+            try:
+                network.hostname(hostname)
+            except ValueError:
+                pass
+
+        self.wlan.active(True)
+        try:
+            self.wlan.disconnect()
+        except Exception:
+            pass
+        self.wlan.connect(self.config.WIFI_SSID, self.config.WIFI_PASSWORD)
+
+        for _ in range(max_attempts):
+            _feed(self.wdt_cb)
+            if self.wlan.isconnected():
+                static_ip = getattr(self.config, "STATIC_IP", None)
+                if static_ip:
+                    subnet = getattr(self.config, "SUBNET", "255.255.255.0")
+                    gateway = getattr(self.config, "GATEWAY", None)
+                    dns = getattr(self.config, "DNS", gateway)
+                    if gateway and dns:
+                        self.wlan.ifconfig((static_ip, subnet, gateway, dns))
+                        time.sleep_ms(200)
+                print("[WIFI] Connected:", self.wlan.ifconfig())
+                return True
+            time.sleep_ms(500)
+
+        print("[WIFI] Connection failed")
+        return False
+
+    def sync_ntp(self, force=False):
+        """Sync RTC via NTP so TLS certificate validity dates verify accurately."""
+        now = time.ticks_ms()
+        if not force and self.last_ntp_ms is not None:
+            if time.ticks_diff(now, self.last_ntp_ms) < 43200000 and time.gmtime()[0] >= 2025:
+                return True
+
+        servers = getattr(self.config, "NTP_SERVERS", DEFAULT_NTP_SERVERS)
+        for host in servers:
+            _feed(self.wdt_cb)
+            try:
+                ntptime.host = host
+                ntptime.timeout = 4
+                ntptime.settime()
+                if time.gmtime()[0] >= 2025:
+                    self.last_ntp_ms = time.ticks_ms()
+                    print("[NTP] Synced via", host, time.gmtime()[:6])
+                    return True
+            except Exception as e:
+                print("[NTP] Failed", host, ":", e)
+        return time.gmtime()[0] >= 2025
+
+    # --- Low-level HTTPS ---
+
+    def _open_socket(self, scheme, host, port, verify, ca_file):
+        gc.collect()
+        _feed(self.wdt_cb)
+        addr = socket.getaddrinfo(host, port)[0][-1]
+        raw_sock = socket.socket()
+        try:
+            raw_sock.setblocking(True)
+            raw_sock.connect(addr)
+            _feed(self.wdt_cb)
+            if scheme == "https":
+                ctx = _load_ssl_context(verify, ca_file)
+                sock = ctx.wrap_socket(raw_sock, server_hostname=host)
+                sock.setblocking(True)
+                return sock
+            return raw_sock
+        except Exception:
+            try:
+                raw_sock.close()
+            except Exception:
+                pass
+            gc.collect()
+            raise
+
+    def http_request(self, method, url, headers=None, verify=True, ca_file=None):
+        """Perform an HTTP/1.0 request. Returns (status_code, body_bytes) or (None, None)."""
+        scheme, host, port, path = _parse_url(url)
+        if scheme == "https" and verify and time.gmtime()[0] < 2025:
+            if not self.sync_ntp(force=True):
+                print("[TLS] Refusing verified request without valid clock")
+                return None, None
+
+        sock = None
+        try:
+            sock = self._open_socket(scheme, host, port, verify, ca_file)
+            req = [
+                "%s %s HTTP/1.0" % (method, path),
+                "Host: %s" % host,
+                "User-Agent: pikvm-pico/%s" % self.version,
+                "Connection: close",
+            ]
+            if headers:
+                for k, v in headers.items():
+                    req.append("%s: %s" % (k, v))
+            sock.write(("\r\n".join(req) + "\r\n\r\n").encode("utf-8"))
+
+            chunks = []
+            while True:
+                _feed(self.wdt_cb)
+                chunk = sock.read(1024)
+                if not chunk:
+                    break
+                chunks.append(chunk)
+
+            raw = b"".join(chunks)
+            sep = raw.find(b"\r\n\r\n")
+            if sep == -1:
+                return None, None
+            header_line = raw[:raw.find(b"\r\n")].decode("utf-8", "ignore")
+            parts = header_line.split(" ")
+            status = int(parts[1]) if len(parts) >= 2 else 0
+            return status, raw[sep + 4:]
+        except Exception as e:
+            print("[HTTP]", method, host, path, "error:", e)
+            return None, None
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            gc.collect()
+
+    def _download_verified_file(self, url, dest_path, expected_sha256, verify, ca_file):
+        """Stream an HTTPS file directly to flash while computing SHA-256."""
+        scheme, host, port, path = _parse_url(url)
+        if scheme == "https" and verify and time.gmtime()[0] < 2025:
+            if not self.sync_ntp(force=True):
+                return False
+
+        sock = None
+        try:
+            sock = self._open_socket(scheme, host, port, verify, ca_file)
+            req = (
+                "GET %s HTTP/1.0\r\n"
+                "Host: %s\r\n"
+                "User-Agent: pikvm-pico/%s\r\n"
+                "Connection: close\r\n\r\n"
+            ) % (path, host, self.version)
+            sock.write(req.encode("utf-8"))
+
+            # Read headers first
+            buf = b""
+            while b"\r\n\r\n" not in buf:
+                _feed(self.wdt_cb)
+                chunk = sock.read(512)
+                if not chunk:
+                    return False
+                buf += chunk
+                if len(buf) > 8192:
+                    return False
+
+            sep = buf.find(b"\r\n\r\n")
+            header_line = buf[:buf.find(b"\r\n")].decode("utf-8", "ignore")
+            parts = header_line.split(" ")
+            status = int(parts[1]) if len(parts) >= 2 else 0
+            if status != 200:
+                print("[OTA] HTTP", status, "for", url)
+                return False
+
+            body_start = buf[sep + 4:]
+            h = hashlib.sha256()
+            with open(dest_path, "wb") as f:
+                if body_start:
+                    f.write(body_start)
+                    h.update(body_start)
+                while True:
+                    _feed(self.wdt_cb)
+                    chunk = sock.read(1024)
+                    if not chunk:
+                        break
+                    f.write(chunk)
+                    h.update(chunk)
+
+            digest = ubinascii.hexlify(h.digest()).decode("utf-8")
+            if digest != expected_sha256.lower():
+                print("[OTA] SHA256 mismatch for", dest_path, "got", digest)
+                try:
+                    os.remove(dest_path)
+                except OSError:
+                    pass
+                return False
+            return True
+        except Exception as e:
+            print("[OTA] Download error:", e)
+            try:
+                os.remove(dest_path)
+            except OSError:
+                pass
+            return False
+        finally:
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            gc.collect()
+
+    # --- PiKVM API ---
+
+    def _pikvm_auth_headers(self):
+        auth_str = self.config.PIKVM_USER + ":" + self.config.PIKVM_PASS
+        creds = ubinascii.b2a_base64(auth_str.encode("utf-8")).decode("utf-8").strip()
+        return {"Authorization": "Basic " + creds}
+
+    def _pikvm_tls_opts(self):
+        verify = getattr(self.config, "PIKVM_TLS_VERIFY", True)
+        ca_file = getattr(self.config, "PIKVM_CA_FILE", "ca_pikvm.der")
+        return verify, ca_file
+
+    def poll_pikvm(self):
+        """Poll PiKVM /api/switch. Returns (port, name, total_ports, ping_ms) or (None, None, total_ports, None)."""
+        if not self.ensure_wifi():
+            return None, None, self.total_ports, None
+
+        t0 = time.ticks_ms()
+        verify, ca_file = self._pikvm_tls_opts()
+        url = "https://%s/api/switch" % self.config.PIKVM_HOST
+        status, body = self.http_request("GET", url, self._pikvm_auth_headers(), verify=verify, ca_file=ca_file)
+        ping_ms = time.ticks_diff(time.ticks_ms(), t0)
+
+        if status != 200 or not body:
+            return None, None, self.total_ports, None
+
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except Exception as e:
+            print("[PIKVM] JSON error:", e)
+            return None, None, self.total_ports, None
+
+        if not data or not data.get("ok"):
+            return None, None, self.total_ports, None
+
+        result = data.get("result", {})
+        summary = result.get("summary", {})
+        port = summary.get("active_port")
+        active_id = summary.get("active_id")
+        ports = result.get("model", {}).get("ports", [])
+        if ports:
+            self.total_ports = len(ports)
+
+        if port is None:
+            return None, None, self.total_ports, None
+
+        name = None
+        if active_id:
+            for p in ports:
+                if p.get("id") == active_id:
+                    name = p.get("name") or None
+                    break
+
+        return port, name, self.total_ports, ping_ms
+
+    def set_port(self, port):
+        if not self.ensure_wifi():
+            return False
+        verify, ca_file = self._pikvm_tls_opts()
+        url = "https://%s/api/switch/set_active?port=%d" % (self.config.PIKVM_HOST, port)
+        status, _ = self.http_request("POST", url, self._pikvm_auth_headers(), verify=verify, ca_file=ca_file)
+        return status == 200
+
+    def set_port_led(self, port, state):
+        if not self.ensure_wifi():
+            return False
+        verify, ca_file = self._pikvm_tls_opts()
+        state_str = "1" if state else "0"
+        url = "https://%s/api/switch/set_port_params?port=%d&led=%s" % (self.config.PIKVM_HOST, port, state_str)
+        status, _ = self.http_request("POST", url, self._pikvm_auth_headers(), verify=verify, ca_file=ca_file)
+        return status == 200
+
+    # --- Remote Config, OTA, Heartbeat ---
+
+    def fetch_remote_config(self):
+        """Fetch optional remote config JSON and cache it to flash."""
+        url = getattr(self.config, "REMOTE_CONFIG_URL", None)
+        if not url or not self.ensure_wifi():
+            return False
+
+        verify = getattr(self.config, "PUBLIC_TLS_VERIFY", True)
+        ca_file = getattr(self.config, "REMOTE_CONFIG_CA_FILE", getattr(self.config, "PUBLIC_CA_FILE", "ca_public.der"))
+        status, body = self.http_request("GET", url, verify=verify, ca_file=ca_file)
+        if status != 200 or not body:
+            return False
+
+        try:
+            data = json.loads(body.decode("utf-8"))
+            self._apply_remote_config(data)
+            with open(REMOTE_CONFIG_CACHE, "w") as f:
+                json.dump(data, f)
+            print("[CFG] Remote config updated")
+            return True
+        except Exception as e:
+            print("[CFG] Remote config parse error:", e)
+            return False
+
+    def check_ota(self, status_cb=None):
+        """Check OTA manifest; if a newer version is available, verify SHA-256, stage, and reboot."""
+        url = getattr(self.config, "OTA_MANIFEST_URL", None)
+        if not url or not self.ensure_wifi():
+            return False
+
+        verify = getattr(self.config, "PUBLIC_TLS_VERIFY", True)
+        ca_file = getattr(self.config, "OTA_CA_FILE", getattr(self.config, "PUBLIC_CA_FILE", "ca_public.der"))
+        status, body = self.http_request("GET", url, verify=verify, ca_file=ca_file)
+        if status != 200 or not body:
+            return False
+
+        try:
+            manifest = json.loads(body.decode("utf-8"))
+        except Exception as e:
+            print("[OTA] Manifest JSON error:", e)
+            return False
+
+        target_ver = str(manifest.get("version", "")).strip()
+        files = manifest.get("files", {})
+        if not target_ver or target_ver == self.version or not isinstance(files, dict) or not files:
+            return False
+
+        print("[OTA] Update available:", self.version, "->", target_ver)
+        if status_cb:
+            status_cb("OTA " + target_ver)
+
+        staged = []
+        for name, meta in files.items():
+            if name not in OTA_ALLOWED_FILES:
+                print("[OTA] Skipping disallowed file:", name)
+                continue
+            file_url = meta.get("url")
+            sha256 = meta.get("sha256")
+            if not file_url or not sha256:
+                self._cleanup_staged(staged)
+                return False
+            tmp = name + ".new"
+            if not self._download_verified_file(file_url, tmp, sha256, verify=verify, ca_file=ca_file):
+                self._cleanup_staged(staged)
+                return False
+            staged.append((name, tmp))
+
+        if not staged:
+            return False
+
+        # Mark OTA pending before swapping files so boot.py can roll back on crash
+        with open(PENDING_FILE, "w") as f:
+            f.write("new")
+
+        for name, tmp in staged:
+            bak = name + ".bak"
+            if _exists(bak):
+                os.remove(bak)
+            if _exists(name):
+                os.rename(name, bak)
+            os.rename(tmp, name)
+
+        print("[OTA] Applied", target_ver, "- rebooting")
+        time.sleep_ms(300)
+        machine.reset()
+        return True
+
+    @staticmethod
+    def _cleanup_staged(staged):
+        for _, tmp in staged:
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+    @staticmethod
+    def mark_healthy():
+        """Clear OTA pending marker once the new firmware completes a healthy poll."""
+        if _exists(PENDING_FILE):
+            try:
+                os.remove(PENDING_FILE)
+                print("[OTA] Boot confirmed healthy")
+            except OSError:
+                pass
+
+    def send_heartbeat(self, port, ping_ms=None):
+        """Send an optional Uptime Kuma push heartbeat over verified HTTPS."""
+        base_url = getattr(self.config, "HEARTBEAT_URL", None)
+        if not base_url or not self.ensure_wifi():
+            return False
+
+        sep = "&" if "?" in base_url else "?"
+        msg = _url_encode_value("v%s port=%s" % (self.version, port + 1 if port is not None else "none"))
+        url = "%s%sstatus=up&msg=%s" % (base_url, sep, msg)
+        if ping_ms is not None:
+            url += "&ping=%d" % max(0, int(ping_ms))
+
+        verify = getattr(self.config, "PUBLIC_TLS_VERIFY", True)
+        ca_file = getattr(self.config, "HEARTBEAT_CA_FILE", getattr(self.config, "PUBLIC_CA_FILE", "ca_public.der"))
+        status, _ = self.http_request("GET", url, verify=verify, ca_file=ca_file)
+        return status == 200

@@ -1,60 +1,60 @@
 """
-PiKVM Enviro+ Display
-Shows the currently active PiKVM Switch port on a Pico W with Enviro+ Pack.
+PiKVM Enviro+ Display (v2.0.0)
+Raspberry Pi Pico W + Pimoroni Enviro+ Pack (240x240 ST7789 LCD)
+
+Features:
+- Verified TLS (SSLContext + DER CA) with NTP clock sync
+- WiFi auto-reconnect and RP2040 hardware watchdog
+- Auto-detected PiKVM switch port count
+- Change-only rendering (no redundant redraws every poll)
+- Optional remote config JSON pull, SHA-256 verified OTA with boot rollback,
+  and Uptime Kuma push heartbeats
+
+Requires Pimoroni MicroPython >= v1.25.0.
+Repository: https://github.com/veteranbv/pikvm-enviro-display
 """
 
+import machine
 import time
-import network
-import ssl
-import socket
-import json
 from picographics import PicoGraphics, DISPLAY_ENVIRO_PLUS
+from pikvm_client import PiKVMClient
 
-# Import user config
 try:
     import config
 except ImportError:
     print("ERROR: config.py not found. Copy config.example.py to src/config.py")
     raise
 
-# Display setup
+VERSION = "2.0.0"
+
 display = PicoGraphics(display=DISPLAY_ENVIRO_PLUS)
 WIDTH, HEIGHT = display.get_bounds()
 
-# Colors
 BLACK = display.create_pen(0, 0, 0)
 WHITE = display.create_pen(255, 255, 255)
 GRAY = display.create_pen(100, 100, 100)
 LIGHT_GRAY = display.create_pen(140, 140, 140)
 CYAN = display.create_pen(0, 255, 255)
+DIM_CYAN = display.create_pen(0, 180, 180)
 GREEN = display.create_pen(0, 255, 0)
 RED = display.create_pen(255, 0, 0)
 
-# State
-last_port = None
-last_name = None
-connected = False
-
 
 def clear():
-    """Clear display to black."""
     display.set_pen(BLACK)
     display.clear()
 
 
 def center_text(text, y, scale=1, pen=WHITE):
-    """Draw centered text at y position."""
     display.set_pen(pen)
     display.set_font("bitmap8")
     width = display.measure_text(text, scale)
-    x = (WIDTH - width) // 2
+    x = max(0, (WIDTH - width) // 2)
     display.text(text, x, y, WIDTH, scale)
 
 
 def draw_status_dot(ok=True):
-    """Draw status indicator dot at bottom."""
     display.set_pen(GREEN if ok else RED)
-    # Draw a filled circle using rectangle approximation
     cx, cy, r = WIDTH // 2, HEIGHT - 25, 6
     for dy in range(-r, r + 1):
         dx = int((r * r - dy * dy) ** 0.5)
@@ -62,8 +62,7 @@ def draw_status_dot(ok=True):
 
 
 def draw_accent_bar(bright=False):
-    """Draw horizontal accent bar."""
-    display.set_pen(CYAN if bright else display.create_pen(0, 180, 180))
+    display.set_pen(CYAN if bright else DIM_CYAN)
     bar_width = 80
     bar_height = 3
     x = (WIDTH - bar_width) // 2
@@ -71,17 +70,15 @@ def draw_accent_bar(bright=False):
     display.rectangle(x, y, bar_width, bar_height)
 
 
-def render(port, name, ip=None, ok=True):
-    """Render the main display."""
+def render(port, total_ports, name, ip=None, ok=True):
     clear()
     display.set_font("bitmap8")
 
-    # Calculate vertical positions based on what content we have
     has_name = name is not None
     has_ip = ip is not None
 
     if has_name and has_ip:
-        port_y, name_y, ip_y = 25, 60, 90
+        port_y, name_y, ip_y = 25, 65, 98
     elif has_name:
         port_y, name_y = 40, 80
     elif has_ip:
@@ -89,174 +86,30 @@ def render(port, name, ip=None, ok=True):
     else:
         port_y = 60
 
-    # Port number - always shown, large
-    port_text = f"PORT {port + 1}"
-    center_text(port_text, port_y, scale=3, pen=WHITE)
+    center_text("PORT %d" % (port + 1), port_y, scale=3, pen=WHITE)
 
-    # Server name from PiKVM (if available)
     if has_name:
         center_text(name.upper(), name_y, scale=2, pen=CYAN)
 
-    # Server IP from config (if available)
     if has_ip:
         center_text(ip, ip_y, scale=2, pen=LIGHT_GRAY)
 
-    # Accent bar
     draw_accent_bar()
-
-    # Port indicator
-    indicator_text = f"{port + 1} / {config.TOTAL_PORTS}"
-    center_text(indicator_text, HEIGHT // 2 + 45, scale=2, pen=GRAY)
-
-    # Status dot
+    center_text("%d / %d" % (port + 1, total_ports), HEIGHT // 2 + 45, scale=2, pen=GRAY)
     draw_status_dot(ok)
-
     display.update()
 
 
-def render_connecting():
-    """Show connecting screen."""
+def render_status(title, subtitle="", ok=True):
     clear()
-    center_text("CONNECTING", HEIGHT // 2 - 20, scale=2, pen=CYAN)
-    center_text("...", HEIGHT // 2 + 10, scale=2, pen=GRAY)
+    center_text(title.upper(), HEIGHT // 2 - 20, scale=2, pen=CYAN if ok else RED)
+    if subtitle:
+        center_text(subtitle, HEIGHT // 2 + 15, scale=2, pen=GRAY)
+    draw_status_dot(ok=ok)
     display.update()
-
-
-def render_error(msg):
-    """Show error screen."""
-    clear()
-    center_text(msg.upper(), HEIGHT // 2 - 10, scale=2, pen=RED)
-    draw_status_dot(ok=False)
-    display.update()
-
-
-def connect_wifi():
-    """Connect to WiFi with retry."""
-    # Set hostname before activating interface
-    if hasattr(config, 'HOSTNAME') and config.HOSTNAME:
-        try:
-            network.hostname(config.HOSTNAME)
-        except ValueError:
-            pass  # Invalid hostname, use default
-
-    wlan = network.WLAN(network.STA_IF)
-    wlan.active(True)
-
-    # Configure static IP if specified
-    if hasattr(config, 'STATIC_IP') and config.STATIC_IP:
-        wlan.ifconfig((
-            config.STATIC_IP,
-            getattr(config, 'SUBNET', '255.255.255.0'),
-            getattr(config, 'GATEWAY', '10.222.222.1'),
-            getattr(config, 'DNS', '10.222.222.1')
-        ))
-
-    if wlan.isconnected():
-        return True
-
-    render_connecting()
-    wlan.connect(config.WIFI_SSID, config.WIFI_PASSWORD)
-
-    max_attempts = 20
-    for _ in range(max_attempts):
-        if wlan.isconnected():
-            return True
-        time.sleep(0.5)
-
-    return False
-
-
-def http_get(host, path, user, password):
-    """
-    Make HTTPS GET request with basic auth.
-    Returns parsed JSON or None on error.
-    """
-    import ubinascii
-
-    # Basic auth header
-    auth_str = user + ":" + password
-    credentials = ubinascii.b2a_base64(auth_str.encode()).decode().strip()
-
-    try:
-        # Resolve and connect
-        addr = socket.getaddrinfo(host, 443)[0][-1]
-        sock = socket.socket()
-        sock.setblocking(True)
-        sock.connect(addr)
-
-        # Wrap with SSL (MicroPython style - no cert verification)
-        sock = ssl.wrap_socket(sock, server_hostname=host)
-        sock.setblocking(True)
-
-        # Send request
-        request = "GET " + path + " HTTP/1.0\r\n"
-        request += "Host: " + host + "\r\n"
-        request += "Authorization: Basic " + credentials + "\r\n"
-        request += "Connection: close\r\n\r\n"
-        sock.write(request.encode())
-
-        # Read response
-        response = b""
-        while True:
-            chunk = sock.read(1024)
-            if not chunk:
-                break
-            response += chunk
-
-        sock.close()
-
-        # Parse response - find JSON body after headers
-        response = response.decode()
-        body_start = response.find("\r\n\r\n")
-        if body_start == -1:
-            return None
-
-        body = response[body_start + 4:]
-        return json.loads(body)
-
-    except Exception as e:
-        print(f"HTTP error: {e}")
-        return None
-
-
-def poll_pikvm():
-    """
-    Poll PiKVM switch state.
-    Returns (port, name) tuple or (None, None) on error.
-    """
-    data = http_get(
-        config.PIKVM_HOST,
-        "/api/switch",
-        config.PIKVM_USER,
-        config.PIKVM_PASS
-    )
-
-    if not data or not data.get("ok"):
-        return None, None
-
-    result = data.get("result", {})
-    summary = result.get("summary", {})
-    port = summary.get("active_port")
-    active_id = summary.get("active_id")
-
-    if port is None:
-        return None, None
-
-    # Get port name from model.ports list by matching active_id
-    name = None
-    if active_id:
-        ports = result.get("model", {}).get("ports", [])
-        for p in ports:
-            if p.get("id") == active_id:
-                name = p.get("name") or None
-                break
-
-    return port, name
 
 
 def animate_change():
-    """Brief flash animation on port change."""
-    # Flash the accent bar bright
     for _ in range(2):
         clear()
         draw_accent_bar(bright=True)
@@ -268,55 +121,93 @@ def animate_change():
 
 
 def main():
-    """Main entry point."""
-    global last_port, last_name, connected
+    render_status("CONNECTING", "v" + VERSION, ok=True)
 
-    # Initial display
-    render_connecting()
+    wdt = None
 
-    # Connect to WiFi
-    if not connect_wifi():
-        render_error("NO WIFI")
+    def feed_wdt():
+        if wdt is not None:
+            wdt.feed()
+
+    client = PiKVMClient(config, VERSION, wdt_cb=feed_wdt)
+
+    while not client.ensure_wifi():
+        render_status("NO WIFI", "RETRYING", ok=False)
         time.sleep(5)
-        # Retry forever
-        while not connect_wifi():
-            render_error("NO WIFI")
-            time.sleep(5)
 
-    connected = True
+    render_status("SYNC TIME", "NTP", ok=True)
+    client.sync_ntp(force=True)
+    client.fetch_remote_config()
+    client.check_ota(status_cb=lambda msg: render_status("UPDATING", msg, ok=True))
 
-    # Main loop
+    if getattr(config, "ENABLE_WATCHDOG", True):
+        wdt = machine.WDT(timeout=8000)
+
+    remote_cfg_interval = getattr(config, "REMOTE_CONFIG_INTERVAL_MS", 300000)
+    ota_interval = getattr(config, "OTA_CHECK_INTERVAL_MS", 21600000)
+    hb_interval = getattr(config, "HEARTBEAT_INTERVAL_MS", 60000)
+
+    now = time.ticks_ms()
+    last_poll = time.ticks_add(now, -client.poll_interval_ms)
+    last_cfg = now
+    last_ota = now
+    last_hb = time.ticks_add(now, -hb_interval)
+
+    last_port = None
+    last_state = None
+    last_ping = None
+    healthy_confirmed = False
+
     while True:
+        feed_wdt()
         try:
-            port, name = poll_pikvm()
+            now = time.ticks_ms()
 
-            if port is None:
-                render_error("OFFLINE")
-                connected = False
-            else:
-                # Check for port change
-                if port != last_port:
-                    if last_port is not None:
+            if time.ticks_diff(now, last_poll) >= client.poll_interval_ms:
+                last_poll = now
+                client.sync_ntp(force=False)
+                port, name, total_ports, ping_ms = client.poll_pikvm()
+
+                if port is None:
+                    if last_state != ("OFFLINE",):
+                        render_status("OFFLINE", "PIKVM", ok=False)
+                        last_state = ("OFFLINE",)
+                else:
+                    last_ping = ping_ms
+                    if not healthy_confirmed:
+                        client.mark_healthy()
+                        healthy_confirmed = True
+
+                    if last_port is not None and port != last_port:
                         animate_change()
                     last_port = port
-                    last_name = name
 
-                # Get IP from config (optional)
-                ip = None
-                if hasattr(config, 'SERVER_IPS'):
-                    ip = config.SERVER_IPS.get(port)
+                    ip = client.server_ips.get(port)
+                    state = (port, total_ports, name, ip)
+                    if state != last_state:
+                        render(port, total_ports, name, ip, ok=True)
+                        last_state = state
 
-                render(port, name, ip, ok=True)
-                connected = True
+            if last_port is not None and time.ticks_diff(now, last_hb) >= hb_interval:
+                last_hb = now
+                client.send_heartbeat(last_port, last_ping)
+
+            if time.ticks_diff(now, last_cfg) >= remote_cfg_interval:
+                last_cfg = now
+                if client.fetch_remote_config() and last_port is not None:
+                    last_state = None
+
+            if time.ticks_diff(now, last_ota) >= ota_interval:
+                last_ota = now
+                client.check_ota(status_cb=lambda msg: render_status("UPDATING", msg, ok=True))
 
         except Exception as e:
-            print(f"Error: {e}")
-            render_error("ERROR")
-            connected = False
+            print("[MAIN] Error:", e)
+            render_status("ERROR", str(e)[:14], ok=False)
+            last_state = ("ERROR",)
 
-        time.sleep_ms(config.POLL_INTERVAL_MS)
+        time.sleep_ms(100)
 
 
-# Run on boot
 if __name__ == "__main__":
     main()
