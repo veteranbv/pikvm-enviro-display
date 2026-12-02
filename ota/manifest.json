@@ -1,0 +1,17 @@
+{
+  "version": "2.0.0",
+  "files": {
+    "boot.py": {
+      "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/boot.py",
+      "sha256": "9ba984290768d45d01c51235df8607341cf79ccabdb90315a8e04128d62cc6ef"
+    },
+    "pikvm_client.py": {
+      "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/pikvm_client.py",
+      "sha256": "39dffe58cb8fa2528f73bb67ca42b84ad60667e10be37880eb7cbf4351232713"
+    },
+    "main.py": {
+      "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/main.py",
+      "sha256": "43d63a8e2392f34cfb2d670164b599853d7105e7f3421bbb9962f2c0c0f303e9"
+    }
+  }
+}

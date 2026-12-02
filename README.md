@@ -184,3 +184,40 @@ Each project addresses different aspects of physical interaction with PiKVM:
 ## License
 
 MIT
+
+---
+
+## v2.0 Features (Verified TLS, Remote Config, Pull OTA & Heartbeats)
+
+v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware into:
+
+- `src/boot.py` - OTA rollback supervisor (automatically restores `.bak` files if a new release crashes before completing a healthy PiKVM poll).
+- `src/pikvm_client.py` - Shared WiFi auto-reconnect, NTP sync, verified TLS (`ssl.SSLContext` + DER CA), PiKVM API, remote config pull, SHA-256 OTA, and heartbeat client.
+- `src/main.py` - Change-only Enviro+ display loop with RP2040 hardware watchdog (`machine.WDT`).
+- `ota/manifest.json` - SHA-256 manifest for pull-based OTA updates.
+
+### Verified TLS Setup
+
+1. Convert your PiKVM root CA certificate to DER and copy it to the Pico as `:ca_pikvm.der`:
+   ```bash
+   openssl x509 -in root-ca.pem -outform DER -out ca_pikvm.der
+   mpremote cp ca_pikvm.der :ca_pikvm.der
+   ```
+2. For HTTPS OTA / Remote Config / Uptime Kuma push (e.g., Let's Encrypt / GitHub), copy `ISRG Root X1` DER as `:ca_public.der`.
+3. Set `PIKVM_HOST` in `src/config.py` to the DNS hostname on your PiKVM certificate, with `PIKVM_TLS_VERIFY = True`.
+
+### Deploying v2.0 via `mpremote`
+
+```bash
+mpremote cp src/boot.py :boot.py
+mpremote cp src/pikvm_client.py :pikvm_client.py
+mpremote cp src/main.py :main.py
+mpremote cp src/config.py :config.py
+mpremote reset
+```
+
+### Remote Config & Pull-Based OTA
+
+- **Remote Config (`REMOTE_CONFIG_URL`):** Polls a JSON file (`{"server_ips": {"0": "192.168.1.10"}, "poll_interval_ms": 2000}`) at boot and every 5 minutes, caching to `:remote_config.json`.
+- **Pull OTA (`OTA_MANIFEST_URL`):** Checks `ota/manifest.json` at boot and every 6 hours. Downloads only allowlisted Python files, verifies SHA-256 before swapping, preserves `config.py` and `*.der`, and rolls back automatically on crash.
+- **Heartbeat (`HEARTBEAT_URL`):** Optional Uptime Kuma push monitor URL called every 60 seconds with firmware version, active port, and poll latency.
