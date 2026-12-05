@@ -1,5 +1,3 @@
-"""Requires Pimoroni MicroPython >= 1.25.0 for ssl.SSLContext."""
-
 import machine
 import time
 from picographics import PicoGraphics, DISPLAY_ENVIRO_PLUS
