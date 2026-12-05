@@ -1,5 +1,5 @@
 """
-PiKVM Enviro+ Display (v2.0.0)
+PiKVM Enviro+ Display
 Raspberry Pi Pico W + Pimoroni Enviro+ Pack (240x240 ST7789 LCD)
 
 Features:
@@ -25,7 +25,7 @@ except ImportError:
     print("ERROR: config.py not found. Copy config.example.py to src/config.py")
     raise
 
-VERSION = "2.0.0"
+VERSION = "2.0.1"
 
 display = PicoGraphics(display=DISPLAY_ENVIRO_PLUS)
 WIDTH, HEIGHT = display.get_bounds()
