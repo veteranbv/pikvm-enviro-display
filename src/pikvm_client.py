@@ -1,16 +1,3 @@
-"""
-Shared core client for PiKVM Pico W displays (MicroPython >= 1.25).
-
-Provides:
-- WiFi connection with automatic reconnect
-- NTP clock synchronization (required for TLS certificate validity checks)
-- Verified HTTPS client (ssl.SSLContext + DER CA bundle, zero socket leaks)
-- PiKVM /api/switch polling and port/LED control (auto-detects port count)
-- Optional remote config JSON pull with local flash cache
-- Optional SHA-256 verified pull-based OTA with atomic staging and rollback
-- Optional Uptime Kuma (or generic HTTPS) push heartbeat
-"""
-
 import gc
 import hashlib
 import json
@@ -43,7 +30,6 @@ def _feed(wdt_cb):
 
 
 def _parse_url(url):
-    """Parse http(s)://host[:port]/path into (scheme, host, port, path)."""
     if url.startswith("https://"):
         scheme = "https"
         rest = url[8:]
@@ -75,7 +61,6 @@ def _parse_url(url):
 
 
 def _url_encode_value(value):
-    """Minimal percent-encoder for query parameter values."""
     safe = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_.~"
     out = []
     for ch in str(value):
@@ -88,7 +73,6 @@ def _url_encode_value(value):
 
 
 def _load_ssl_context(verify, ca_file):
-    """Build an SSLContext. Fail closed if verify=True and CA file is missing."""
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     if verify:
         if not ca_file or not _exists(ca_file):
@@ -103,8 +87,6 @@ def _load_ssl_context(verify, ca_file):
 
 
 class PiKVMClient:
-    """Manages WiFi, NTP, verified TLS, PiKVM API, remote config, OTA, and heartbeats."""
-
     def __init__(self, config, version, wdt_cb=None):
         self.config = config
         self.version = version
@@ -151,10 +133,7 @@ class PiKVMClient:
             except (ValueError, TypeError):
                 pass
 
-    # --- WiFi & NTP ---
-
     def ensure_wifi(self, max_attempts=20):
-        """Ensure WiFi is connected, reconnecting automatically if dropped."""
         if self.wlan.isconnected():
             return True
 
@@ -191,7 +170,6 @@ class PiKVMClient:
         return False
 
     def sync_ntp(self, force=False):
-        """Sync RTC via NTP so TLS certificate validity dates verify accurately."""
         now = time.ticks_ms()
         if not force and self.last_ntp_ms is not None:
             if time.ticks_diff(now, self.last_ntp_ms) < 43200000 and time.gmtime()[0] >= 2025:
@@ -211,8 +189,6 @@ class PiKVMClient:
             except Exception as e:
                 print("[NTP] Failed", host, ":", e)
         return time.gmtime()[0] >= 2025
-
-    # --- Low-level HTTPS ---
 
     def _open_socket(self, scheme, host, port, verify, ca_file):
         gc.collect()
@@ -238,7 +214,6 @@ class PiKVMClient:
             raise
 
     def http_request(self, method, url, headers=None, verify=True, ca_file=None):
-        """Perform an HTTP/1.0 request. Returns (status_code, body_bytes) or (None, None)."""
         scheme, host, port, path = _parse_url(url)
         if scheme == "https" and verify and time.gmtime()[0] < 2025:
             if not self.sync_ntp(force=True):
@@ -287,7 +262,6 @@ class PiKVMClient:
             gc.collect()
 
     def _download_verified_file(self, url, dest_path, expected_sha256, verify, ca_file):
-        """Stream an HTTPS file directly to flash while computing SHA-256."""
         scheme, host, port, path = _parse_url(url)
         if scheme == "https" and verify and time.gmtime()[0] < 2025:
             if not self.sync_ntp(force=True):
@@ -304,7 +278,6 @@ class PiKVMClient:
             ) % (path, host, self.version)
             sock.write(req.encode("utf-8"))
 
-            # Read headers first
             buf = b""
             while b"\r\n\r\n" not in buf:
                 _feed(self.wdt_cb)
@@ -361,8 +334,6 @@ class PiKVMClient:
                     pass
             gc.collect()
 
-    # --- PiKVM API ---
-
     def _pikvm_auth_headers(self):
         auth_str = self.config.PIKVM_USER + ":" + self.config.PIKVM_PASS
         creds = ubinascii.b2a_base64(auth_str.encode("utf-8")).decode("utf-8").strip()
@@ -374,7 +345,6 @@ class PiKVMClient:
         return verify, ca_file
 
     def poll_pikvm(self):
-        """Poll PiKVM /api/switch. Returns (port, name, total_ports, ping_ms) or (None, None, total_ports, None)."""
         if not self.ensure_wifi():
             return None, None, self.total_ports, None
 
@@ -433,10 +403,7 @@ class PiKVMClient:
         status, _ = self.http_request("POST", url, self._pikvm_auth_headers(), verify=verify, ca_file=ca_file)
         return status == 200
 
-    # --- Remote Config, OTA, Heartbeat ---
-
     def fetch_remote_config(self):
-        """Fetch optional remote config JSON and cache it to flash."""
         url = getattr(self.config, "REMOTE_CONFIG_URL", None)
         if not url or not self.ensure_wifi():
             return False
@@ -459,7 +426,6 @@ class PiKVMClient:
             return False
 
     def check_ota(self, status_cb=None):
-        """Check OTA manifest; if a newer version is available, verify SHA-256, stage, and reboot."""
         url = getattr(self.config, "OTA_MANIFEST_URL", None)
         if not url or not self.ensure_wifi():
             return False
@@ -504,7 +470,6 @@ class PiKVMClient:
         if not staged:
             return False
 
-        # Mark OTA pending before swapping files so boot.py can roll back on crash
         with open(boot.PENDING_FILE, "w") as f:
             f.write("new")
 
@@ -531,7 +496,6 @@ class PiKVMClient:
 
     @staticmethod
     def mark_healthy():
-        """Clear OTA pending marker once the new firmware completes a healthy poll."""
         if _exists(boot.PENDING_FILE):
             try:
                 os.remove(boot.PENDING_FILE)
@@ -540,7 +504,6 @@ class PiKVMClient:
                 pass
 
     def send_heartbeat(self, port, ping_ms=None):
-        """Send an optional Uptime Kuma push heartbeat over verified HTTPS."""
         base_url = getattr(self.config, "HEARTBEAT_URL", None)
         if not base_url or not self.ensure_wifi():
             return False

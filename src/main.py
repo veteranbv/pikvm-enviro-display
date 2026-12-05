@@ -1,18 +1,4 @@
-"""
-PiKVM Enviro+ Display
-Raspberry Pi Pico W + Pimoroni Enviro+ Pack (240x240 ST7789 LCD)
-
-Features:
-- Verified TLS (SSLContext + DER CA) with NTP clock sync
-- WiFi auto-reconnect and RP2040 hardware watchdog
-- Auto-detected PiKVM switch port count
-- Change-only rendering (no redundant redraws every poll)
-- Optional remote config JSON pull, SHA-256 verified OTA with boot rollback,
-  and Uptime Kuma push heartbeats
-
-Requires Pimoroni MicroPython >= v1.25.0.
-Repository: https://github.com/veteranbv/pikvm-enviro-display
-"""
+"""Requires Pimoroni MicroPython >= 1.25.0 for ssl.SSLContext."""
 
 import machine
 import time

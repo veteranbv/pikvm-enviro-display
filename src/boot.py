@@ -1,11 +1,3 @@
-"""
-OTA boot supervisor for PiKVM Pico W displays.
-
-If a freshly applied OTA update crashes or reboots before main.py marks the
-boot healthy (clearing .ota_pending), this supervisor automatically restores
-the .bak copies on the next boot so a bad release cannot brick the device.
-"""
-
 import os
 
 PENDING_FILE = ".ota_pending"
