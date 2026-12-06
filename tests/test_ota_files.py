@@ -197,6 +197,88 @@ class OtaFilesTest(unittest.TestCase):
         for name in ("boot.py", "pikvm_client.py", "main.py", "config.py", "manifest.json"):
             self.assertIn(name, trees[0], "Project structure omits %s." % name)
 
+    def test_verified_tls_fails_closed_without_ca(self):
+        with self.assertRaises(OSError):
+            pikvm_client._load_ssl_context(True, None)
+        with self.assertRaises(OSError):
+            pikvm_client._load_ssl_context(True, "missing-ca.der")
+
+    def test_swap_crash_keeps_pending_marker_for_rollback(self):
+        name = "main.py"
+        original = b"old main"
+        with tempfile.TemporaryDirectory() as tmp_name:
+            tmp = Path(tmp_name)
+            (tmp / name).write_bytes(original)
+
+            class Config:
+                OTA_MANIFEST_URL = "https://example.invalid/ota/manifest.json"
+
+            body = json.dumps({
+                "version": "9.9.9",
+                "files": {
+                    name: {
+                        "url": "https://example.invalid/src/" + name,
+                        "sha256": "unused",
+                    }
+                },
+            }).encode()
+            renames = {"n": 0}
+            real_rename = pikvm_client.os.rename
+
+            def rename(src, dst):
+                renames["n"] += 1
+                if renames["n"] == 1:
+                    real_rename(src, dst)
+                    return
+                raise OSError("power loss")
+
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                if not hasattr(__import__("time"), "sleep_ms"):
+                    __import__("time").sleep_ms = lambda ms: None
+                client = pikvm_client.PiKVMClient(Config(), "2.0.2")
+                client.ensure_wifi = lambda max_attempts=20: True
+                client.http_request = lambda method, url, headers=None, verify=True, ca_file=None: (
+                    200,
+                    body,
+                )
+
+                def download(url, dest_path, expected_sha256, verify, ca_file):
+                    with open(dest_path, "wb") as handle:
+                        handle.write(b"new main")
+                    return True
+
+                client._download_verified_file = download
+                pikvm_client.os.rename = rename
+                with contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(OSError):
+                        client.check_ota()
+            finally:
+                pikvm_client.os.rename = real_rename
+                os.chdir(cwd)
+
+            pending = tmp / boot.PENDING_FILE
+            self.assertTrue(
+                pending.is_file(),
+                "Write %s before replacing files. A crash mid-swap must still be able to roll back."
+                % boot.PENDING_FILE,
+            )
+            self.assertEqual(pending.read_text().strip(), "new")
+            self.assertEqual((tmp / (name + ".bak")).read_bytes(), original)
+
+            restored = False
+            for _ in range(2):
+                self._run_boot(tmp)
+                if (tmp / name).is_file() and (tmp / name).read_bytes() == original and not pending.exists():
+                    restored = True
+                    break
+            self.assertTrue(
+                restored,
+                "A crash mid-swap left %s unrestored. The pending marker has to be written before the rename."
+                % name,
+            )
+
     def _run_boot(self, tmp):
         result = subprocess.run(
             [sys.executable, str(SRC / "boot.py")],
