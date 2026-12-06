@@ -9,7 +9,7 @@ the .bak copies on the next boot so a bad release cannot brick the device.
 import os
 
 PENDING_FILE = ".ota_pending"
-MANAGED_FILES = ("main.py", "pikvm_client.py")
+MANAGED_FILES = ("boot.py", "pikvm_client.py", "main.py")
 
 
 def _exists(path):
@@ -57,4 +57,5 @@ def check_ota_state():
             pass
 
 
-check_ota_state()
+if __name__ == "__main__":
+    check_ota_state()

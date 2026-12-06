@@ -46,10 +46,14 @@ It's a pure display-only device—no buttons, no input, just a constant visual r
 pikvm-enviro-display/
 ├── README.md
 ├── .gitignore
-├── config.example.py      # Template config
+├── config.example.py
+├── ota/
+│   └── manifest.json
 └── src/
-    ├── main.py            # Application (runs on boot)
-    └── config.py          # Your config (gitignored)
+    ├── boot.py
+    ├── pikvm_client.py
+    ├── main.py
+    └── config.py
 ```
 
 ## Installation
@@ -96,9 +100,12 @@ cp config.example.py src/config.py
 # Edit src/config.py with your values
 nano src/config.py
 
-# Copy to Pico
-mpremote cp src/config.py :config.py
+# Copy to Pico. config.py stays off the OTA list.
+mpremote cp src/boot.py :boot.py
+mpremote cp src/pikvm_client.py :pikvm_client.py
 mpremote cp src/main.py :main.py
+mpremote cp src/config.py :config.py
+mpremote reset
 ```
 
 ### 4. Configure
@@ -135,7 +142,7 @@ import main
 main.main()
 ```
 
-Once working, the Pico will auto-run `main.py` on boot.
+Once working, the Pico runs `boot.py` and then `main.py` on boot.
 
 ## Troubleshooting
 
@@ -205,16 +212,6 @@ v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware 
    ```
 2. For HTTPS OTA / Remote Config / Uptime Kuma push (e.g., Let's Encrypt / GitHub), copy `ISRG Root X1` DER as `:ca_public.der`.
 3. Set `PIKVM_HOST` in `src/config.py` to the DNS hostname on your PiKVM certificate, with `PIKVM_TLS_VERIFY = True`.
-
-### Deploying v2.0 via `mpremote`
-
-```bash
-mpremote cp src/boot.py :boot.py
-mpremote cp src/pikvm_client.py :pikvm_client.py
-mpremote cp src/main.py :main.py
-mpremote cp src/config.py :config.py
-mpremote reset
-```
 
 ### Remote Config & Pull-Based OTA
 

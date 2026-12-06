@@ -23,9 +23,9 @@ import ssl
 import time
 import ubinascii
 
-PENDING_FILE = ".ota_pending"
+import boot
+
 REMOTE_CONFIG_CACHE = "remote_config.json"
-OTA_ALLOWED_FILES = ("main.py", "pikvm_client.py", "boot.py")
 DEFAULT_NTP_SERVERS = ("time.cloudflare.com", "time.google.com", "pool.ntp.org")
 
 
@@ -487,7 +487,7 @@ class PiKVMClient:
 
         staged = []
         for name, meta in files.items():
-            if name not in OTA_ALLOWED_FILES:
+            if name not in boot.MANAGED_FILES:
                 print("[OTA] Skipping disallowed file:", name)
                 continue
             file_url = meta.get("url")
@@ -505,7 +505,7 @@ class PiKVMClient:
             return False
 
         # Mark OTA pending before swapping files so boot.py can roll back on crash
-        with open(PENDING_FILE, "w") as f:
+        with open(boot.PENDING_FILE, "w") as f:
             f.write("new")
 
         for name, tmp in staged:
@@ -532,9 +532,9 @@ class PiKVMClient:
     @staticmethod
     def mark_healthy():
         """Clear OTA pending marker once the new firmware completes a healthy poll."""
-        if _exists(PENDING_FILE):
+        if _exists(boot.PENDING_FILE):
             try:
-                os.remove(PENDING_FILE)
+                os.remove(boot.PENDING_FILE)
                 print("[OTA] Boot confirmed healthy")
             except OSError:
                 pass
