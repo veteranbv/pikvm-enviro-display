@@ -1,5 +1,5 @@
 {
-  "version": "2.0.1",
+  "version": "2.0.2",
   "files": {
     "boot.py": {
       "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/boot.py",
@@ -11,7 +11,7 @@
     },
     "main.py": {
       "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/main.py",
-      "sha256": "25640e8c24af777ac8f1e175f1d6b3ef6bf29397299449cb8c33840cd441a207"
+      "sha256": "e24374a192ad71776272b8e978b2613c317b06d3db057a3af4448ac398441b4b"
     }
   }
 }

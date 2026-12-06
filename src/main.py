@@ -25,7 +25,7 @@ except ImportError:
     print("ERROR: config.py not found. Copy config.example.py to src/config.py")
     raise
 
-VERSION = "2.0.1"
+VERSION = "2.0.2"
 
 display = PicoGraphics(display=DISPLAY_ENVIRO_PLUS)
 WIDTH, HEIGHT = display.get_bounds()
@@ -120,28 +120,26 @@ def animate_change():
         time.sleep_ms(50)
 
 
-def main():
+def startup(wdt_factory, client_factory, sleep):
     render_status("CONNECTING", "v" + VERSION, ok=True)
-
-    wdt = None
+    wdt = wdt_factory(timeout=8000) if getattr(config, "ENABLE_WATCHDOG", True) else None
 
     def feed_wdt():
         if wdt is not None:
             wdt.feed()
 
-    client = PiKVMClient(config, VERSION, wdt_cb=feed_wdt)
-
+    client = client_factory(config, VERSION, feed_wdt)
     while not client.ensure_wifi():
         render_status("NO WIFI", "RETRYING", ok=False)
-        time.sleep(5)
-
+        sleep(5)
     render_status("SYNC TIME", "NTP", ok=True)
     client.sync_ntp(force=True)
     client.fetch_remote_config()
     client.check_ota(status_cb=lambda msg: render_status("UPDATING", msg, ok=True))
+    return client, feed_wdt
 
-    if getattr(config, "ENABLE_WATCHDOG", True):
-        wdt = machine.WDT(timeout=8000)
+def main():
+    client, feed_wdt = startup(machine.WDT, PiKVMClient, time.sleep)
 
     remote_cfg_interval = getattr(config, "REMOTE_CONFIG_INTERVAL_MS", 300000)
     ota_interval = getattr(config, "OTA_CHECK_INTERVAL_MS", 21600000)
