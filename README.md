@@ -78,10 +78,9 @@ For the display to show meaningful server names, configure them in PiKVM:
 
 ```bash
 # SSH into your PiKVM
-curl -k -X POST "https://localhost/api/switch/set_port_params?port=0" \
+curl -k -X POST "https://localhost/api/switch/set_port_params?port=0&name=proxmox-01" \
   -H "X-KVMD-User: admin" \
-  -H "X-KVMD-Passwd: yourpassword" \
-  -d "name=proxmox-01"
+  -H "X-KVMD-Passwd: yourpassword"
 ```
 
 Repeat for each port. If not configured, the display shows "PORT N".
@@ -118,7 +117,7 @@ WIFI_SSID = "your-ssid"
 WIFI_PASSWORD = "your-password"
 
 # PiKVM
-PIKVM_HOST = "192.168.1.100"    # IP only, no https://
+PIKVM_HOST = "pikvm.example.local"  # Name on the PiKVM certificate, no https://
 PIKVM_USER = "admin"
 PIKVM_PASS = "password"
 TOTAL_PORTS = 8
@@ -163,10 +162,9 @@ Once working, the Pico runs `boot.py` and then `main.py` on boot.
 Port names aren't configured in PiKVM. Set them via the API:
 
 ```bash
-curl -k -X POST "https://YOUR_PIKVM/api/switch/set_port_params?port=0" \
+curl -k -X POST "https://YOUR_PIKVM/api/switch/set_port_params?port=0&name=my-server" \
   -H "X-KVMD-User: admin" \
-  -H "X-KVMD-Passwd: password" \
-  -d "name=my-server"
+  -H "X-KVMD-Passwd: password"
 ```
 
 ## Related Projects
@@ -217,4 +215,4 @@ v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware 
 
 - **Remote Config (`REMOTE_CONFIG_URL`):** Polls a JSON file (`{"server_ips": {"0": "192.168.1.10"}, "poll_interval_ms": 2000}`) at boot and every 5 minutes, caching to `:remote_config.json`.
 - **Pull OTA (`OTA_MANIFEST_URL`):** Checks `ota/manifest.json` at boot and every 6 hours. Downloads only allowlisted Python files, verifies SHA-256 before swapping, preserves `config.py` and `*.der`, and rolls back automatically on crash.
-- **Heartbeat (`HEARTBEAT_URL`):** Optional Uptime Kuma push monitor URL called every 60 seconds with firmware version, active port, and poll latency.
+- **Heartbeat (`HEARTBEAT_URL`):** Optional Uptime Kuma push monitor URL called every 60 seconds with firmware version, active port, and poll latency. It stops while the display shows `OFFLINE`, so the monitor reports a PiKVM that is down.

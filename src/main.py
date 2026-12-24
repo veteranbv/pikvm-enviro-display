@@ -86,7 +86,9 @@ def render(port, total_ports, name, ip=None, ok=True):
     else:
         port_y = 60
 
-    center_text("PORT %d" % (port + 1), port_y, scale=3, pen=WHITE)
+    # PiKVM reports port -1 while no port is active.
+    active = port >= 0
+    center_text("PORT %d" % (port + 1) if active else "NO PORT", port_y, scale=3, pen=WHITE)
 
     if has_name:
         center_text(name.upper(), name_y, scale=2, pen=CYAN)
@@ -95,7 +97,8 @@ def render(port, total_ports, name, ip=None, ok=True):
         center_text(ip, ip_y, scale=2, pen=LIGHT_GRAY)
 
     draw_accent_bar()
-    center_text("%d / %d" % (port + 1, total_ports), HEIGHT // 2 + 45, scale=2, pen=GRAY)
+    port_text = "%s / %d" % (port + 1 if active else "-", total_ports)
+    center_text(port_text, HEIGHT // 2 + 45, scale=2, pen=GRAY)
     draw_status_dot(ok)
     display.update()
 
@@ -152,6 +155,7 @@ def main():
     last_hb = time.ticks_add(now, -hb_interval)
 
     last_port = None
+    online = False
     last_state = None
     last_ping = None
     healthy_confirmed = False
@@ -165,8 +169,9 @@ def main():
                 last_poll = now
                 client.sync_ntp(force=False)
                 port, name, total_ports, ping_ms = client.poll_pikvm()
+                online = port is not None
 
-                if port is None:
+                if not online:
                     if last_state != ("OFFLINE",):
                         render_status("OFFLINE", "PIKVM", ok=False)
                         last_state = ("OFFLINE",)
@@ -186,7 +191,7 @@ def main():
                         render(port, total_ports, name, ip, ok=True)
                         last_state = state
 
-            if last_port is not None and time.ticks_diff(now, last_hb) >= hb_interval:
+            if online and time.ticks_diff(now, last_hb) >= hb_interval:
                 last_hb = now
                 client.send_heartbeat(last_port, last_ping)
 
