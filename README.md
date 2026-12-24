@@ -215,4 +215,9 @@ v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware 
 
 - **Remote Config (`REMOTE_CONFIG_URL`):** Polls a JSON file (`{"server_ips": {"0": "192.168.1.10"}, "poll_interval_ms": 2000}`) at boot and every 5 minutes, caching to `:remote_config.json`.
 - **Pull OTA (`OTA_MANIFEST_URL`):** Checks `ota/manifest.json` at boot and every 6 hours. Downloads only allowlisted Python files, verifies SHA-256 before swapping, preserves `config.py` and `*.der`, and rolls back automatically on crash.
+- **Releasing:** Displays install what `ota/manifest.json` names, so a change on `main` alone does not reach them.
+  1. Raise `VERSION` in `src/main.py` and merge it.
+  2. Start that version on a Pico W over USB, before anything goes out over the air. The Pico compiles these files in its own memory, and a `pikvm_client.py` much larger than the 19,643 bytes of 2.0.2 has not been tried on a real board. Set `OTA_MANIFEST_URL = None` in its `config.py` for this test. Otherwise the board goes back to the published version at its first check.
+  3. Tag the merge commit (`git tag v2.0.3 <commit>`) and push the tag.
+  4. Run `python3 tools/check_manifest.py v2.0.3` and merge the new manifest. Displays install it at their next check.
 - **Heartbeat (`HEARTBEAT_URL`):** Optional Uptime Kuma push monitor URL called every 60 seconds with firmware version, active port, and poll latency. It stops while the display shows `OFFLINE`, so the monitor reports a PiKVM that is down.
