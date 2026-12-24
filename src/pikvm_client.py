@@ -514,6 +514,17 @@ class PiKVMClient:
         except OSError:
             pass
 
+    @staticmethod
+    def _unconfirmed_release():
+        """The release that was installed and has not been healthy yet, or None."""
+        if not _exists(boot.PENDING_FILE):
+            return None
+        try:
+            with open(boot.TARGET_FILE, "r") as f:
+                return f.read().strip()
+        except OSError:
+            return ""
+
     def _back_up(self, names):
         """Copy the running files to .bak. A copy leaves the original in place if the power fails."""
         for name in boot.MANAGED_FILES:
@@ -552,6 +563,11 @@ class PiKVMClient:
         if not target_ver or target_ver == self.version or not isinstance(files, dict) or not files:
             return False
 
+        unconfirmed = self._unconfirmed_release()
+        if unconfirmed == target_ver:
+            print("[OTA]", target_ver, "is installed and waits for a healthy poll")
+            return False
+
         if self._failed_starts(target_ver) >= OTA_MAX_ATTEMPTS:
             print("[OTA] Skipping", target_ver, "because it did not become healthy")
             return False
@@ -578,6 +594,14 @@ class PiKVMClient:
 
         if not staged:
             return False
+
+        if unconfirmed is not None:
+            # The .bak files are the last good release. Restart so boot.py restores it. It then installs this one.
+            print("[OTA]", unconfirmed, "never got healthy, rolling back before", target_ver)
+            self._cleanup_staged(staged)
+            time.sleep_ms(300)
+            machine.reset()
+            return True
 
         try:
             self._back_up([name for name, _ in staged])
