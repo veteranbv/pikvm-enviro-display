@@ -137,9 +137,13 @@ def startup(wdt_factory, client_factory, sleep):
         sleep(5)
     render_status("SYNC TIME", "NTP", ok=True)
     client.sync_ntp(force=True)
-    client.fetch_remote_config()
-    client.check_ota(status_cb=lambda msg: render_status("UPDATING", msg, ok=True))
+    try:
+        client.fetch_remote_config()
+        client.check_ota(status_cb=lambda msg: render_status("UPDATING", msg, ok=True))
+    except Exception as e:
+        print("[MAIN] Startup check failed:", e)
     return client, feed_wdt
+
 
 def main():
     client, feed_wdt = startup(machine.WDT, PiKVMClient, time.sleep)
