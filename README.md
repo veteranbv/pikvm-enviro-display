@@ -196,7 +196,7 @@ MIT
 
 v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware into:
 
-- `src/boot.py` - OTA rollback supervisor (automatically restores `.bak` files if a new release crashes before completing a healthy PiKVM poll).
+- `src/boot.py` - OTA rollback supervisor (restores the `.bak` files if a new release restarts before it completes a healthy PiKVM poll).
 - `src/pikvm_client.py` - Shared WiFi auto-reconnect, NTP sync, verified TLS (`ssl.SSLContext` + DER CA), PiKVM API, remote config pull, SHA-256 OTA, and heartbeat client.
 - `src/main.py` - Change-only Enviro+ display loop with RP2040 hardware watchdog (`machine.WDT`).
 - `ota/manifest.json` - SHA-256 manifest for pull-based OTA updates.
@@ -214,7 +214,7 @@ v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware 
 ### Remote Config & Pull-Based OTA
 
 - **Remote Config (`REMOTE_CONFIG_URL`):** Polls a JSON file (`{"server_ips": {"0": "192.168.1.10"}, "poll_interval_ms": 2000}`) at boot and every 5 minutes, caching to `:remote_config.json`.
-- **Pull OTA (`OTA_MANIFEST_URL`):** Checks `ota/manifest.json` at boot and every 6 hours. Downloads only allowlisted Python files, verifies SHA-256 before swapping, preserves `config.py` and `*.der`, and rolls back automatically on crash.
+- **Pull OTA (`OTA_MANIFEST_URL`):** Checks `ota/manifest.json` at boot and every 6 hours. Downloads only allowlisted Python files, verifies SHA-256 before swapping and preserves `config.py` and `*.der`. If a new release does not reach a healthy PiKVM poll, the next start restores the old version. After three failed starts that release is skipped until the manifest offers another version. With `ENABLE_WATCHDOG = False` a release that hangs or fails while loading needs a power cycle before the rollback.
 - **Releasing:** Displays install what `ota/manifest.json` names, so a change on `main` alone does not reach them.
   1. Raise `VERSION` in `src/main.py` and merge it.
   2. Start that version on a Pico W over USB, before anything goes out over the air. The Pico compiles these files in its own memory, and a `pikvm_client.py` much larger than the 19,643 bytes of 2.0.2 has not been tried on a real board. Set `OTA_MANIFEST_URL = None` in its `config.py` for this test. Otherwise the board goes back to the published version at its first check.

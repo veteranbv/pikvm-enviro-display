@@ -27,6 +27,7 @@ import boot
 
 REMOTE_CONFIG_CACHE = "remote_config.json"
 DEFAULT_NTP_SERVERS = ("time.cloudflare.com", "time.google.com", "pool.ntp.org")
+OTA_MAX_ATTEMPTS = 3
 
 
 def _exists(path):
@@ -35,6 +36,18 @@ def _exists(path):
         return True
     except OSError:
         return False
+
+
+def _write(path, text):
+    with open(path, "w") as f:
+        f.write(text)
+
+
+def _remove(path):
+    try:
+        os.remove(path)
+    except OSError:
+        pass
 
 
 def _feed(wdt_cb):
@@ -458,6 +471,37 @@ class PiKVMClient:
             print("[CFG] Remote config parse error:", e)
             return False
 
+    @staticmethod
+    def _failed_starts(version):
+        try:
+            with open(boot.FAILED_FILE, "r") as f:
+                return f.read().split("\n").count(version)
+        except OSError:
+            return 0
+
+    @staticmethod
+    def _count_failure(version):
+        try:
+            with open(boot.FAILED_FILE, "a") as f:
+                f.write(version + "\n")
+        except OSError:
+            pass
+
+    def _back_up(self, names):
+        """Copy the running files to .bak. A copy leaves the original in place if the power fails."""
+        for name in boot.MANAGED_FILES:
+            _remove(name + ".bak")
+        for name in names:
+            if not _exists(name):
+                continue
+            with open(name, "rb") as source, open(name + ".bak", "wb") as copy:
+                while True:
+                    _feed(self.wdt_cb)
+                    chunk = source.read(1024)
+                    if not chunk:
+                        break
+                    copy.write(chunk)
+
     def check_ota(self, status_cb=None):
         """Check OTA manifest; if a newer version is available, verify SHA-256, stage, and reboot."""
         url = getattr(self.config, "OTA_MANIFEST_URL", None)
@@ -479,6 +523,10 @@ class PiKVMClient:
         target_ver = str(manifest.get("version", "")).strip()
         files = manifest.get("files", {})
         if not target_ver or target_ver == self.version or not isinstance(files, dict) or not files:
+            return False
+
+        if self._failed_starts(target_ver) >= OTA_MAX_ATTEMPTS:
+            print("[OTA] Skipping", target_ver, "because it did not become healthy")
             return False
 
         print("[OTA] Update available:", self.version, "->", target_ver)
@@ -504,19 +552,24 @@ class PiKVMClient:
         if not staged:
             return False
 
-        # Mark OTA pending before swapping files so boot.py can roll back on crash
-        with open(boot.PENDING_FILE, "w") as f:
-            f.write("new")
+        try:
+            self._back_up([name for name, _ in staged])
+        except OSError as e:
+            print("[OTA] Backup error:", e)
+            self._cleanup_staged(staged)
+            return False
 
-        for name, tmp in staged:
-            bak = name + ".bak"
-            if _exists(bak):
-                os.remove(bak)
-            if _exists(name):
-                os.rename(name, bak)
-            os.rename(tmp, name)
-
-        print("[OTA] Applied", target_ver, "- rebooting")
+        _write(boot.TARGET_FILE, target_ver)
+        _write(boot.PENDING_FILE, "applying")
+        try:
+            for name, tmp in staged:
+                os.rename(tmp, name)
+            _write(boot.PENDING_FILE, "new")
+            print("[OTA] Applied", target_ver, "- rebooting")
+        except Exception as e:
+            # Restart so boot.py restores the old files. A healthy poll would confirm the mix.
+            print("[OTA] Install error, rolling back:", e)
+            self._count_failure(target_ver)
         time.sleep_ms(300)
         machine.reset()
         return True
@@ -524,20 +577,17 @@ class PiKVMClient:
     @staticmethod
     def _cleanup_staged(staged):
         for _, tmp in staged:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+            _remove(tmp)
 
     @staticmethod
     def mark_healthy():
-        """Clear OTA pending marker once the new firmware completes a healthy poll."""
+        """Confirm the running release. The marker goes first: while it exists, boot.py restores every .bak it finds."""
         if _exists(boot.PENDING_FILE):
-            try:
-                os.remove(boot.PENDING_FILE)
-                print("[OTA] Boot confirmed healthy")
-            except OSError:
-                pass
+            _remove(boot.PENDING_FILE)
+            _remove(boot.FAILED_FILE)
+            print("[OTA] Boot confirmed healthy")
+        for name in boot.MANAGED_FILES:
+            _remove(name + ".bak")
 
     def send_heartbeat(self, port, ping_ms=None):
         """Send an optional Uptime Kuma push heartbeat over verified HTTPS."""
