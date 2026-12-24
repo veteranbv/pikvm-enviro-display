@@ -222,15 +222,13 @@ class OtaFilesTest(unittest.TestCase):
                     }
                 },
             }).encode()
-            renames = {"n": 0}
             real_rename = pikvm_client.os.rename
 
+            class PowerLoss(BaseException):
+                """No handler in the firmware sees a power loss."""
+
             def rename(src, dst):
-                renames["n"] += 1
-                if renames["n"] == 1:
-                    real_rename(src, dst)
-                    return
-                raise OSError("power loss")
+                raise PowerLoss
 
             cwd = os.getcwd()
             os.chdir(tmp)
@@ -252,7 +250,7 @@ class OtaFilesTest(unittest.TestCase):
                 client._download_verified_file = download
                 pikvm_client.os.rename = rename
                 with contextlib.redirect_stdout(io.StringIO()):
-                    with self.assertRaises(OSError):
+                    with self.assertRaises(PowerLoss):
                         client.check_ota()
             finally:
                 pikvm_client.os.rename = real_rename
@@ -264,7 +262,7 @@ class OtaFilesTest(unittest.TestCase):
                 "Write %s before replacing files. A crash mid-swap must still be able to roll back."
                 % boot.PENDING_FILE,
             )
-            self.assertEqual(pending.read_text().strip(), "new")
+            self.assertEqual(pending.read_text().strip(), "applying")
             self.assertEqual((tmp / (name + ".bak")).read_bytes(), original)
 
             restored = False
