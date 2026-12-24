@@ -146,7 +146,7 @@ class PiKVMClient:
         return out
 
     def _load_cached_remote_config(self):
-        if not _exists(REMOTE_CONFIG_CACHE):
+        if not getattr(self.config, "REMOTE_CONFIG_URL", None) or not _exists(REMOTE_CONFIG_CACHE):
             return
         try:
             with open(REMOTE_CONFIG_CACHE, "r") as f:

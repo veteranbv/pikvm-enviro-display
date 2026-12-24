@@ -176,9 +176,10 @@ def main():
                 online = port is not None
 
                 if not online:
-                    if last_state != ("OFFLINE",):
-                        render_status("OFFLINE", "PIKVM", ok=False)
-                        last_state = ("OFFLINE",)
+                    state = ("OFFLINE", "PIKVM") if client.wlan.isconnected() else ("NO WIFI", "RETRYING")
+                    if state != last_state:
+                        render_status(*state, ok=False)
+                        last_state = state
                 else:
                     last_ping = ping_ms
                     if not healthy_confirmed:
