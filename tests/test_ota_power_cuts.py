@@ -138,7 +138,7 @@ class PowerCutTest(unittest.TestCase):
     def boot(self):
         runpy.run_path(str(ROOT / "src" / "boot.py"), run_name="__main__")
 
-    def update(self, running="2", offered="3", names=FILES):
+    def update(self, running="2", offered="3", names=FILES, downloads=True):
         """The running version checks for updates. True if it installed one and restarted."""
         client = pikvm_client.PiKVMClient(
             types.SimpleNamespace(OTA_MANIFEST_URL="https://ota.invalid/manifest.json"), running
@@ -150,11 +150,12 @@ class PowerCutTest(unittest.TestCase):
         def download(url, destination, *args, **kwargs):
             with open(destination, "w") as handle:
                 handle.write("%s %s" % (offered, url.rsplit("/", 1)[1]))
-            return True
+            return downloads
 
         client._download_verified_file = download
         try:
-            return client.check_ota()
+            self.assertFalse(client.check_ota(), "went on without a restart")
+            return False
         except Reset:
             return True
 
@@ -220,6 +221,53 @@ class PowerCutTest(unittest.TestCase):
         self.boot()
         self.boot()
         self.assertEqual(self.versions(), ["2"] * 3)
+
+    def test_the_next_release_does_not_replace_the_last_good_backup(self):
+        for named in (True, False):  # 2.0.2 does not write .ota_target when it installs a release.
+            with self.subTest(named=named):
+                self.install("2")
+                self.update()
+                if not named:
+                    os.remove(".ota_target")
+                self.boot()  # 3 runs and never gets healthy.
+                self.assertTrue(self.update(running="3", offered="4"), "restarts")
+                self.assertFalse([name for name in os.listdir() if name.endswith(".new")])
+                self.boot()
+                self.assertEqual(self.versions(), ["2"] * 3)
+                self.assertEqual(pikvm_client.PiKVMClient._failed_starts("3"), int(named))
+                self.assertTrue(self.update(offered="4"))
+                self.boot()
+                self.assertEqual(self.versions(), ["4"] * 3)
+                self.boot()  # 4 does not get healthy either.
+                self.assertEqual(self.versions(), ["2"] * 3)
+
+    def test_a_cut_while_the_next_release_is_offered(self):
+        def prepare():
+            self.update()
+            self.boot()
+
+        cuts = self.cut_everywhere(prepare, lambda: self.update(running="3", offered="4"))
+        self.assertGreater(cuts, 5)
+
+    def test_a_next_release_that_cannot_be_downloaded_changes_nothing(self):
+        self.install("2")
+        self.update()
+        self.boot()
+        self.assertFalse(self.update(running="3", offered="4", downloads=False))
+        self.assertEqual(self.versions(), ["3"] * 3)
+        pikvm_client.PiKVMClient.mark_healthy()
+        self.boot()
+        self.assertEqual(self.versions(), ["3"] * 3)
+
+    def test_a_release_that_reports_the_old_version_gets_to_run(self):
+        """It was installed again on every start and never reached its first poll."""
+        self.install("2")
+        self.assertTrue(self.update())
+        self.boot()
+        self.assertFalse(self.update(running="2", offered="3"))
+        pikvm_client.PiKVMClient.mark_healthy()
+        self.boot()
+        self.assertEqual(self.versions(), ["3"] * 3)
 
     def test_a_failed_swap_is_rolled_back_and_tried_three_times(self):
         real_rename = os.rename
