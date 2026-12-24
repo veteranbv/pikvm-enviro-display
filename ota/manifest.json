@@ -7,11 +7,11 @@
     },
     "pikvm_client.py": {
       "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/pikvm_client.py",
-      "sha256": "72d0ec1bce1d9ac44057cd507a20b8b2f20360ccfb0aea8cb6a30cac133ab18f"
+      "sha256": "fab4e4b67216d36048bf6d333771d4a74ecc9c50cac71e332753ded69e885ffc"
     },
     "main.py": {
       "url": "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/main.py",
-      "sha256": "e24374a192ad71776272b8e978b2613c317b06d3db057a3af4448ac398441b4b"
+      "sha256": "332620a25392878904823870aacf840b1234018e3ccbedbd49262e7c3c90efcf"
     }
   }
 }

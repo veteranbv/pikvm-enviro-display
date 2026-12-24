@@ -546,7 +546,7 @@ class PiKVMClient:
             return False
 
         sep = "&" if "?" in base_url else "?"
-        msg = _url_encode_value("v%s port=%s" % (self.version, port + 1 if port is not None else "none"))
+        msg = _url_encode_value("v%s port=%s" % (self.version, port + 1 if port is not None and port >= 0 else "none"))
         url = "%s%sstatus=up&msg=%s" % (base_url, sep, msg)
         if ping_ms is not None:
             url += "&ping=%d" % max(0, int(ping_ms))
