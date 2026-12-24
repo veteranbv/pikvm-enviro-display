@@ -11,6 +11,7 @@ Provides:
 - Optional Uptime Kuma (or generic HTTPS) push heartbeat
 """
 
+import errno
 import gc
 import hashlib
 import json
@@ -18,6 +19,7 @@ import machine
 import network
 import ntptime
 import os
+import select
 import socket
 import ssl
 import time
@@ -27,6 +29,9 @@ import boot
 
 REMOTE_CONFIG_CACHE = "remote_config.json"
 DEFAULT_NTP_SERVERS = ("time.cloudflare.com", "time.google.com", "pool.ntp.org")
+NTP_INTERVAL_MS = 43200000
+NTP_RETRY_MS = 600000
+CONNECT_TIMEOUT_MS = 5000
 OTA_MAX_ATTEMPTS = 3
 
 
@@ -123,7 +128,7 @@ class PiKVMClient:
         self.version = version
         self.wdt_cb = wdt_cb
         self.wlan = network.WLAN(network.STA_IF)
-        self.last_ntp_ms = None
+        self.next_ntp_ms = None
         self.total_ports = getattr(config, "TOTAL_PORTS", 8)
         self.server_ips = self._normalize_server_ips(getattr(config, "SERVER_IPS", {}))
         self.poll_interval_ms = getattr(config, "POLL_INTERVAL_MS", 2000)
@@ -206,9 +211,8 @@ class PiKVMClient:
     def sync_ntp(self, force=False):
         """Sync RTC via NTP so TLS certificate validity dates verify accurately."""
         now = time.ticks_ms()
-        if not force and self.last_ntp_ms is not None:
-            if time.ticks_diff(now, self.last_ntp_ms) < 43200000 and time.gmtime()[0] >= 2025:
-                return True
+        if not force and self.next_ntp_ms is not None and time.ticks_diff(self.next_ntp_ms, now) > 0:
+            return time.gmtime()[0] >= 2025
 
         servers = getattr(self.config, "NTP_SERVERS", DEFAULT_NTP_SERVERS)
         for host in servers:
@@ -218,14 +222,36 @@ class PiKVMClient:
                 ntptime.timeout = 4
                 ntptime.settime()
                 if time.gmtime()[0] >= 2025:
-                    self.last_ntp_ms = time.ticks_ms()
+                    self.next_ntp_ms = time.ticks_add(time.ticks_ms(), NTP_INTERVAL_MS)
                     print("[NTP] Synced via", host, time.gmtime()[:6])
                     return True
             except Exception as e:
                 print("[NTP] Failed", host, ":", e)
+        self.next_ntp_ms = time.ticks_add(time.ticks_ms(), NTP_RETRY_MS)
         return time.gmtime()[0] >= 2025
 
     # --- Low-level HTTPS ---
+
+    def _connect(self, sock, addr):
+        """Connect within CONNECT_TIMEOUT_MS. A blocking connect to a silent host outlasts the watchdog."""
+        sock.setblocking(False)
+        try:
+            sock.connect(addr)
+        except OSError as e:
+            if e.errno != errno.EINPROGRESS:
+                raise
+            poller = select.poll()
+            poller.register(sock, select.POLLOUT)
+            start = time.ticks_ms()
+            events = None
+            while not events:
+                if time.ticks_diff(time.ticks_ms(), start) >= CONNECT_TIMEOUT_MS:
+                    raise OSError(errno.ETIMEDOUT)
+                _feed(self.wdt_cb)
+                events = poller.poll(250)
+            if events[0][1] != select.POLLOUT:
+                raise OSError(errno.ECONNREFUSED)
+        sock.setblocking(True)
 
     def _open_socket(self, scheme, host, port, verify, ca_file):
         gc.collect()
@@ -233,8 +259,7 @@ class PiKVMClient:
         addr = socket.getaddrinfo(host, port)[0][-1]
         raw_sock = socket.socket()
         try:
-            raw_sock.setblocking(True)
-            raw_sock.connect(addr)
+            self._connect(raw_sock, addr)
             _feed(self.wdt_cb)
             if scheme == "https":
                 ctx = _load_ssl_context(verify, ca_file)
@@ -462,6 +487,8 @@ class PiKVMClient:
 
         try:
             data = json.loads(body.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("expected a JSON object")
             self._apply_remote_config(data)
             with open(REMOTE_CONFIG_CACHE, "w") as f:
                 json.dump(data, f)

@@ -1,0 +1,240 @@
+"""A host that does not answer must not stop the board. The watchdog fires after 8 seconds."""
+
+import contextlib
+import errno
+import importlib
+import io
+import os
+import socket
+import sys
+import tempfile
+import time
+import types
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+
+WATCHDOG_MS = 8000
+
+
+class Display:
+    def __init__(self, display=None):
+        pass
+
+    def get_bounds(self):
+        return 240, 240
+
+    def __getattr__(self, _name):
+        return lambda *args, **kwargs: 0
+
+
+def _load(name):
+    import binascii
+
+    def reset():
+        sys.modules["machine"].resets += 1
+
+    # The other test files use these stubs too when this file is loaded first.
+    stubs = {
+        "picographics": {"PicoGraphics": Display, "DISPLAY_ENVIRO_PLUS": 1},
+        "config": {},
+        "machine": {"resets": 0, "reset": reset, "WDT": lambda timeout=8000: None},
+        "network": {"STA_IF": 0, "WLAN": lambda _mode: None},
+        "ntptime": {},
+        "ubinascii": {"b2a_base64": binascii.b2a_base64, "hexlify": binascii.hexlify},
+    }
+    for module_name, attributes in stubs.items():
+        if module_name not in sys.modules:
+            module = types.ModuleType(module_name)
+            module.__dict__.update(attributes)
+            sys.modules[module_name] = module
+    return importlib.import_module(name)
+
+
+pikvm_client = _load("pikvm_client")
+main = _load("main")
+
+
+class Clock:
+    """Fake board time. Remembers the longest gap between two watchdog feeds."""
+
+    def __init__(self):
+        self.ms = self.fed_at = self.longest = 0
+
+    def feed(self):
+        self.longest = max(self.longest, self.ms - self.fed_at)
+        self.fed_at = self.ms
+
+    def wait(self, ms):
+        self.ms += ms
+
+
+class SilentSocket:
+    """A host that is switched off: the connect never finishes."""
+
+    def __init__(self, clock):
+        self.clock, self.blocking, self.closed = clock, True, False
+
+    def setblocking(self, flag):
+        self.blocking = flag
+
+    def connect(self, _addr):
+        if self.blocking:
+            self.clock.wait(60000)
+            raise OSError(errno.ETIMEDOUT, "timed out")
+        # Two arguments: with one, CPython leaves errno empty. MicroPython sets it.
+        raise OSError(errno.EINPROGRESS, "in progress")
+
+    def close(self):
+        self.closed = True
+
+
+class NetworkTest(unittest.TestCase):
+    def setUp(self):
+        self.clock = Clock()
+        self.ntp = types.SimpleNamespace(asked=0, answers=True)
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(folder.name)
+
+        def settime():
+            self.ntp.asked += 1
+            if not self.ntp.answers:
+                self.clock.wait(4000)
+                raise OSError(errno.ETIMEDOUT)
+
+        wlan = types.SimpleNamespace(isconnected=lambda: True)
+        for target, name, value in (
+            (sys.modules["network"], "WLAN", lambda _mode: wlan),
+            (sys.modules["ntptime"], "settime", settime),
+            (time, "ticks_ms", lambda: self.clock.ms),
+            (time, "ticks_diff", lambda a, b: a - b),
+            (time, "ticks_add", lambda a, b: a + b),
+            (time, "sleep_ms", self.clock.wait),
+        ):
+            patch = mock.patch.object(target, name, value, create=True)
+            patch.start()
+            self.addCleanup(patch.stop)
+        quiet = contextlib.redirect_stdout(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+
+    def client(self, **config):
+        config = {"PIKVM_HOST": "pikvm.invalid", "PIKVM_USER": "a", "PIKVM_PASS": "b", **config}
+        return pikvm_client.PiKVMClient(types.SimpleNamespace(**config), "1.0", self.clock.feed)
+
+    def test_a_silent_host_is_offline_before_the_watchdog_fires(self):
+        sock = SilentSocket(self.clock)
+        poller = types.SimpleNamespace(register=lambda *a: None)
+        poller.poll = lambda ms: self.clock.wait(ms) or []
+
+        def lookup(_host, _port):
+            self.clock.wait(7000)  # DNS retries cannot feed the watchdog.
+            return [(0, 0, 0, "", ("192.0.2.1", 443))]
+
+        with (
+            mock.patch.object(pikvm_client.socket, "socket", lambda: sock),
+            mock.patch.object(pikvm_client.socket, "getaddrinfo", lookup),
+            mock.patch.object(pikvm_client.select, "poll", lambda: poller),
+        ):
+            port = self.client().poll_pikvm()[0]
+        self.clock.feed()
+        self.assertIsNone(port)
+        self.assertTrue(sock.closed)
+        self.assertLess(self.clock.longest, WATCHDOG_MS)
+        self.assertEqual(self.clock.ms, 7000 + 5000, "the connect gives up after 5 seconds")
+
+    def test_connect_to_real_sockets(self):
+        with socket.socket() as server:
+            server.bind(("127.0.0.1", 0))
+            server.listen(1)
+            address = server.getsockname()
+            with socket.socket() as sock:
+                self.client()._connect(sock, address)
+                self.assertTrue(sock.getblocking(), "TLS needs a blocking socket")
+                self.assertEqual(sock.getpeername(), address)
+        with socket.socket() as sock, self.assertRaises(OSError):
+            self.client()._connect(sock, address)
+
+    def test_a_connect_that_fails_at_once_is_not_waited_for(self):
+        sock = SilentSocket(self.clock)
+        sock.connect = mock.Mock(side_effect=OSError(errno.EHOSTUNREACH, "no route"))
+        with self.assertRaises(OSError) as caught:
+            self.client()._connect(sock, None)
+        self.assertEqual(caught.exception.errno, errno.EHOSTUNREACH)
+
+    def test_an_unreachable_time_server_is_not_asked_on_every_poll(self):
+        client = self.client()
+        client.sync_ntp(force=True)
+        self.clock.wait(11 * 3600 * 1000)
+        client.sync_ntp()
+        self.assertEqual(self.ntp.asked, 1, "synced again before 12 hours")
+        self.ntp.answers = False
+        self.clock.wait(3600 * 1000)
+        for _ in range(100):
+            self.assertTrue(client.sync_ntp(), "the clock is still set")
+            self.clock.wait(2000)
+        self.assertEqual(self.ntp.asked, 4, "one round of three servers in 200 seconds")
+        self.ntp.answers = True
+        self.clock.wait(600 * 1000)
+        client.sync_ntp()
+        self.assertEqual(self.ntp.asked, 5, "tried again after 10 minutes")
+
+    def test_a_reply_that_is_not_an_object_keeps_the_cached_config(self):
+        client = self.client(REMOTE_CONFIG_URL="https://config.invalid/c.json")
+        for body, accepted in ((b'{"server_ips": {"0": "host-a"}}', True), (b"[]", False)):
+            client.http_request = lambda *a, body=body, **k: (200, body)
+            self.assertIs(client.fetch_remote_config(), accepted)
+        self.assertEqual(self.client().server_ips, {0: "host-a"})
+
+    def start(self, wifi=(True,), **steps):
+        """Run startup() with a client whose steps take the given time or raise."""
+        answers = list(wifi)
+
+        def factory(_config, _version, feed):
+            def step(name):
+                def run(*args, **kwargs):
+                    feed()
+                    result = steps.get(name)
+                    if isinstance(result, Exception):
+                        raise result
+                    return True
+
+                return run
+
+            client = types.SimpleNamespace(
+                **{n: step(n) for n in ("sync_ntp", "fetch_remote_config", "check_ota")}
+            )
+            client.ensure_wifi = lambda: feed() or answers.pop(0)
+            return client
+
+        watchdogs = []
+
+        def watchdog(timeout):
+            watchdogs.append(timeout)
+            return types.SimpleNamespace(feed=self.clock.feed)
+
+        main.startup(watchdog, factory, lambda seconds: self.clock.wait(seconds * 1000))
+        return watchdogs
+
+    def test_the_watchdog_runs_before_the_first_network_call(self):
+        self.assertEqual(self.start(wifi=(False, False, True)), [WATCHDOG_MS])
+        self.assertGreater(self.clock.fed_at, 0, "startup did not feed the watchdog")
+        self.assertLess(self.clock.longest, WATCHDOG_MS)
+
+    def test_the_watchdog_can_be_turned_off(self):
+        with mock.patch.object(main.config, "ENABLE_WATCHDOG", False, create=True):
+            self.assertEqual(self.start(), [])
+
+    def test_a_failed_update_check_does_not_end_the_program(self):
+        for step in ("fetch_remote_config", "check_ota"):
+            with self.subTest(step=step):
+                self.start(**{step: AttributeError("'list' object has no attribute 'get'")})
+
+
+if __name__ == "__main__":
+    unittest.main()
