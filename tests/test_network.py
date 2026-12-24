@@ -189,7 +189,35 @@ class NetworkTest(unittest.TestCase):
         for body, accepted in ((b'{"server_ips": {"0": "host-a"}}', True), (b"[]", False)):
             client.http_request = lambda *a, body=body, **k: (200, body)
             self.assertIs(client.fetch_remote_config(), accepted)
-        self.assertEqual(self.client().server_ips, {0: "host-a"})
+        self.assertEqual(self.client(REMOTE_CONFIG_URL="https://config.invalid/c.json").server_ips, {0: "host-a"})
+        local = self.client(SERVER_IPS={0: "host-b"})
+        self.assertEqual(local.server_ips, {0: "host-b"}, "without a URL config.py decides")
+
+    def test_a_lost_wifi_is_not_shown_as_an_offline_pikvm(self):
+        class Stop(BaseException):
+            pass
+
+        polls = [(False, None), (False, None), (True, None), (True, None), (True, 2), (False, None)]
+        client = mock.Mock(poll_interval_ms=0, server_ips={}, total_ports=8)
+
+        def poll():
+            if not polls:
+                raise Stop
+            client.wlan.isconnected.return_value, port = polls.pop(0)
+            return port, None, 8, 5
+
+        client.poll_pikvm = poll
+        shown = []
+        with (
+            mock.patch.object(main, "startup", lambda *steps: (client, self.clock.feed)),
+            mock.patch.object(main.machine, "WDT", None, create=True),
+            mock.patch.object(main, "render_status", lambda title, subtitle="", ok=True: shown.append(title)),
+            mock.patch.object(main, "render", lambda port, *rest, **ok: shown.append(port)),
+            mock.patch.object(main, "animate_change", lambda *args: None),
+            self.assertRaises(Stop),
+        ):
+            main.main()
+        self.assertEqual(shown, ["NO WIFI", "OFFLINE", 2, "NO WIFI"])
 
     def start(self, wifi=(True,), **steps):
         """Run startup() with a client whose steps take the given time or raise."""

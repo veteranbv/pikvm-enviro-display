@@ -100,12 +100,10 @@ cp config.example.py src/config.py
 nano src/config.py
 
 # Copy to Pico. config.py stays off the OTA list.
-mpremote cp src/boot.py :boot.py
-mpremote cp src/pikvm_client.py :pikvm_client.py
-mpremote cp src/main.py :main.py
-mpremote cp src/config.py :config.py
-mpremote reset
+mpremote cp src/boot.py src/pikvm_client.py src/main.py src/config.py : + reset
 ```
+
+`mpremote` stops the program first. On a board that already runs v2.0 the watchdog cannot be stopped and restarts the board after 8 seconds. If that cuts the copy short, run the command again.
 
 ### 4. Configure
 
@@ -152,6 +150,8 @@ Once working, the Pico runs `boot.py` and then `main.py` on boot.
 - Check if your WiFi uses 2.4GHz (Pico W doesn't support 5GHz)
 
 ### OFFLINE Error
+
+WiFi is up, but the PiKVM does not answer or refuses the request.
 
 - Verify PiKVM is reachable from the Pico's network
 - Check `PIKVM_HOST`, `PIKVM_USER`, `PIKVM_PASS` in config
@@ -213,7 +213,7 @@ v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware 
 
 ### Remote Config & Pull-Based OTA
 
-- **Remote Config (`REMOTE_CONFIG_URL`):** Polls a JSON file (`{"server_ips": {"0": "192.168.1.10"}, "poll_interval_ms": 2000}`) at boot and every 5 minutes, caching to `:remote_config.json`.
+- **Remote Config (`REMOTE_CONFIG_URL`):** Polls a JSON file (`{"server_ips": {"0": "192.168.1.10"}, "poll_interval_ms": 2000}`) at boot and every 5 minutes, caching to `:remote_config.json`. Without `REMOTE_CONFIG_URL` the values in `config.py` apply.
 - **Pull OTA (`OTA_MANIFEST_URL`):** Checks `ota/manifest.json` at boot and every 6 hours. Downloads only allowlisted Python files, verifies SHA-256 before swapping and preserves `config.py` and `*.der`. If a new release does not reach a healthy PiKVM poll, the next start restores the old version. A newer release that arrives before that poll does not replace the backup: the board restores the old version first and then installs the newer one. After three failed starts that release is skipped until the manifest offers another version. With `ENABLE_WATCHDOG = False` a release that hangs or fails while loading needs a power cycle before the rollback.
 - **Releasing:** Displays install what `ota/manifest.json` names, so a change on `main` alone does not reach them.
   1. Raise `VERSION` in `src/main.py` and merge it.
