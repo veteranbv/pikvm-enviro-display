@@ -1,13 +1,20 @@
 #!/usr/bin/env python3
-"""Check ota/manifest.json against the firmware sources.
+"""Check the firmware sources, and ota/manifest.json against its release tag.
 
 MANAGED_FILES in src/boot.py is the only list of files an OTA may replace.
 The manifest, the updater, and the rollback supervisor all have to follow it.
+
+Displays install the files that the manifest names. Its links point at a
+version tag, so a change on main reaches a display only with the next release.
+
+    python3 tools/check_manifest.py           check (CI does this)
+    python3 tools/check_manifest.py v2.0.3    write the manifest from that tag
 """
 
 import ast
 import hashlib
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -16,10 +23,9 @@ BOOT = ROOT / "src" / "boot.py"
 CLIENT = ROOT / "src" / "pikvm_client.py"
 MAIN = ROOT / "src" / "main.py"
 MANIFEST = ROOT / "ota" / "manifest.json"
-RAW_URL = (
-    "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/main/src/{name}"
-)
-WRITE_CMD = "python3 tools/check_manifest.py --write"
+RAW_URL = "https://raw.githubusercontent.com/veteranbv/pikvm-enviro-display/{tag}/src/{name}"
+# Published before releases had tags. Its links point at main.
+UNTAGGED = "2.0.2"
 
 
 def die(message):
@@ -27,14 +33,13 @@ def die(message):
     sys.exit(1)
 
 
-def assignment(path, name):
-    tree = ast.parse(path.read_text(), filename=str(path))
-    for node in tree.body:
+def literal(text, name):
+    for node in ast.parse(text).body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == name:
                     return ast.literal_eval(node.value)
-    die("%s has no %s assignment. Add it as a literal in that file." % (path.relative_to(ROOT), name))
+    die("No %s assignment. Add it as a literal at the top level of its file." % name)
 
 
 def assigned_names(path):
@@ -67,8 +72,8 @@ def imports_module(tree, module):
     return False
 
 
-def load_sources():
-    managed = assignment(BOOT, "MANAGED_FILES")
+def check_sources():
+    managed = literal(BOOT.read_text(), "MANAGED_FILES")
     if not isinstance(managed, tuple) or not managed or not all(isinstance(n, str) for n in managed):
         die("MANAGED_FILES in src/boot.py must be a tuple of filename strings.")
     if "boot.py" not in managed:
@@ -78,11 +83,14 @@ def load_sources():
         )
     if "config.py" in managed:
         die("config.py holds device secrets and must not be in MANAGED_FILES.")
-    pending = assignment(BOOT, "PENDING_FILE")
+    for name in managed:
+        if not (ROOT / "src" / name).is_file():
+            die("MANAGED_FILES lists %s but src/%s does not exist." % (name, name))
+    pending = literal(BOOT.read_text(), "PENDING_FILE")
     if pending != ".ota_pending":
         die('PENDING_FILE in src/boot.py must be ".ota_pending".')
 
-    version = assignment(MAIN, "VERSION")
+    version = literal(MAIN.read_text(), "VERSION")
     if not isinstance(version, str) or not version.strip():
         die('VERSION in src/main.py must be a non-empty string.')
 
@@ -102,38 +110,42 @@ def load_sources():
     if imports_module(boot_tree, "pikvm_client"):
         die("src/boot.py must not import pikvm_client. The supervisor has to run when that file is the broken update.")
 
-    return managed, version
+
+def source(tag, name):
+    shown = subprocess.run(
+        ["git", "show", f"refs/tags/{tag}:src/{name}"], cwd=ROOT, capture_output=True
+    )
+    if shown.returncode:
+        die(f"No src/{name} at tag {tag}. Push the tag first, then run: git fetch --tags")
+    return shown.stdout
 
 
-def expected_manifest(managed, version):
+def released(tag):
+    version = literal(source(tag, "main.py"), "VERSION")
+    if tag != f"v{version}":
+        die(
+            f"src/main.py at tag {tag} says VERSION {version}. "
+            "A display would install that release again and again."
+        )
     files = {}
-    for name in managed:
-        path = ROOT / "src" / name
-        if not path.is_file():
-            die("MANAGED_FILES lists %s but src/%s does not exist." % (name, name))
-        digest = hashlib.sha256(path.read_bytes()).hexdigest()
-        files[name] = {"url": RAW_URL.format(name=name), "sha256": digest}
+    for name in literal(source(tag, "boot.py"), "MANAGED_FILES"):
+        digest = hashlib.sha256(source(tag, name)).hexdigest()
+        files[name] = {"url": RAW_URL.format(tag=tag, name=name), "sha256": digest}
     return {"version": version, "files": files}
 
 
 def main():
-    write = "--write" in sys.argv[1:]
-    managed, version = load_sources()
-    expected = expected_manifest(managed, version)
-    actual = json.loads(MANIFEST.read_text()) if MANIFEST.is_file() else None
-    if actual != expected:
-        if not write:
-            die(
-                "ota/manifest.json does not match src (version, file set, url, or sha256).\n"
-                "MANAGED_FILES in src/boot.py is the file list. VERSION in src/main.py is the version.\n"
-                "Fix the sources, then run: %s" % WRITE_CMD
-            )
-        MANIFEST.parent.mkdir(parents=True, exist_ok=True)
-        MANIFEST.write_text(json.dumps(expected, indent=2) + "\n")
-        print("wrote %s" % MANIFEST.relative_to(ROOT))
+    check_sources()
+    if len(sys.argv) > 1:
+        MANIFEST.write_text(json.dumps(released(sys.argv[1]), indent=2) + "\n")
         return
-    if write:
-        print("%s already matches" % MANIFEST.relative_to(ROOT))
+    manifest = json.loads(MANIFEST.read_text())
+    version = manifest["version"]
+    if version != UNTAGGED and manifest != released(f"v{version}"):
+        die(
+            f"ota/manifest.json does not match tag v{version}. "
+            f"Run: python3 tools/check_manifest.py v{version}"
+        )
 
 
 if __name__ == "__main__":
