@@ -208,6 +208,7 @@ def main():
             if time.ticks_diff(now, last_ota) >= ota_interval:
                 last_ota = now
                 client.check_ota(status_cb=lambda msg: render_status("UPDATING", msg, ok=True))
+                last_state = None  # An update that failed leaves its message on the screen.
 
         except Exception as e:
             print("[MAIN] Error:", e)

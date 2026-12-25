@@ -2,6 +2,7 @@
 
 import contextlib
 import errno
+import hashlib
 import importlib
 import io
 import os
@@ -92,6 +93,31 @@ class SilentSocket:
         self.closed = True
 
 
+class SlowSocket:
+    """A server whose answer arrives in pieces, one every 2 seconds."""
+
+    def __init__(self, clock, pieces):
+        self.clock, self.pieces, self.buffer = clock, list(pieces), b""
+        self.blocking, self.closed, self.next_at = True, False, 2000
+
+    def setblocking(self, flag):
+        self.blocking = flag
+
+    def write(self, data):
+        assert self.blocking, "a non-blocking write can send half a request"
+
+    def read(self, size):
+        assert not self.blocking, "a blocking read waits for a silent server"
+        while self.pieces and self.pieces[0] is not None and self.clock.ms >= self.next_at:
+            self.buffer += self.pieces.pop(0)
+            self.next_at += 2000
+        data, self.buffer = self.buffer[:size], self.buffer[size:]
+        return data or (None if self.pieces else b"")
+
+    def close(self):
+        self.closed = True
+
+
 class NetworkTest(unittest.TestCase):
     def setUp(self):
         self.clock = Clock()
@@ -147,6 +173,40 @@ class NetworkTest(unittest.TestCase):
         self.assertTrue(sock.closed)
         self.assertLess(self.clock.longest, WATCHDOG_MS)
         self.assertEqual(self.clock.ms, 7000 + 5000, "the connect gives up after 5 seconds")
+
+    def test_a_server_that_goes_silent_is_given_up(self):
+        head = b"HTTP/1.0 200 OK\r\n\r\n"
+        long = [head] + [b"x" * 700] * 30
+        cases = {  # Each piece arrives 2 seconds after the one before it. None: the server says nothing more.
+            "no answer": ([None], (None, None), 8000),
+            "half an answer": ([head + b'{"ok"', None], (None, None), 8000),
+            "one byte at a time": ([head] + [b"."] * 60, (None, None), 8000),
+            "slow": ([head, b"a", b"b"], (200, b"ab"), 6000),
+            "long": (long, (200, b"x" * 21000), 62000),
+        }
+        for name, (pieces, answer, took) in cases.items():
+            for download in (False, True):
+                with self.subTest(name, download=download):
+                    self.clock.ms = self.clock.fed_at = self.clock.longest = 0
+                    sock = SlowSocket(self.clock, pieces)
+                    poller = mock.Mock(poll=self.clock.wait)
+                    with (
+                        mock.patch.object(pikvm_client.PiKVMClient, "_open_socket", lambda *a: sock),
+                        mock.patch.object(pikvm_client.select, "poll", lambda: poller),
+                    ):
+                        if download:
+                            digest = hashlib.sha256(answer[1] or b"").hexdigest()
+                            got = self.client()._download_verified_file("http://a.invalid/f", "f.new", digest, True, None)
+                            self.assertIs(got, answer[0] == 200)
+                            self.assertIs(Path("f.new").exists(), answer[0] == 200)
+                            Path("f.new").unlink(missing_ok=True)
+                        else:
+                            self.assertEqual(self.client().http_request("GET", "http://a.invalid/f"), answer)
+                    poller.register.assert_called_with(sock, pikvm_client.select.POLLIN)
+                    self.assertTrue(sock.closed)
+                    self.clock.feed()
+                    self.assertLess(self.clock.longest, 1000, "the watchdog was not fed")
+                    self.assertLessEqual(self.clock.ms, took + 2000)
 
     def test_connect_to_real_sockets(self):
         with socket.socket() as server:
@@ -218,6 +278,33 @@ class NetworkTest(unittest.TestCase):
         ):
             main.main()
         self.assertEqual(shown, ["NO WIFI", "OFFLINE", 2, "NO WIFI"])
+
+    def test_a_failed_update_does_not_stay_on_the_screen(self):
+        class Stop(BaseException):
+            pass
+
+        polls = [2, 2, None, None]
+        client = mock.Mock(poll_interval_ms=0, server_ips={}, total_ports=8)
+        client.wlan.isconnected.return_value = True
+        shown = []
+
+        def poll():
+            if not polls:
+                raise Stop
+            return polls.pop(0), None, 8, 5
+
+        client.poll_pikvm = poll
+        client.check_ota = lambda status_cb: status_cb("OTA 9.9.9")
+        with (
+            mock.patch.object(main, "startup", lambda *steps: (client, self.clock.feed)),
+            mock.patch.object(main.machine, "WDT", None, create=True),
+            mock.patch.object(main.config, "OTA_CHECK_INTERVAL_MS", 0, create=True),
+            mock.patch.object(main, "render_status", lambda title, subtitle="", ok=True: shown.append(title)),
+            mock.patch.object(main, "render", lambda port, *rest, **more: shown.append(port)),
+            self.assertRaises(Stop),
+        ):
+            main.main()
+        self.assertEqual(shown, [2, "UPDATING", 2, "UPDATING", "OFFLINE", "UPDATING", "OFFLINE", "UPDATING"])
 
     def start(self, wifi=(True,), **steps):
         """Run startup() with a client whose steps take the given time or raise."""
