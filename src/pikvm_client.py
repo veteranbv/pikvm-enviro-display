@@ -32,6 +32,7 @@ DEFAULT_NTP_SERVERS = ("time.cloudflare.com", "time.google.com", "pool.ntp.org")
 NTP_INTERVAL_MS = 43200000
 NTP_RETRY_MS = 600000
 CONNECT_TIMEOUT_MS = 5000
+RESPONSE_TIMEOUT_MS = 8000
 OTA_MAX_ATTEMPTS = 3
 
 
@@ -275,6 +276,25 @@ class PiKVMClient:
             gc.collect()
             raise
 
+    def _read(self, sock, size):
+        """Read size bytes, fewer only at the end. A blocking read of a silent server outlasts the watchdog."""
+        data = b""
+        start = time.ticks_ms()
+        while len(data) < size:
+            _feed(self.wdt_cb)
+            chunk = sock.read(size - len(data))
+            if chunk:
+                data += chunk
+            elif chunk is not None:
+                break
+            elif time.ticks_diff(time.ticks_ms(), start) >= RESPONSE_TIMEOUT_MS:
+                raise OSError(errno.ETIMEDOUT)
+            else:
+                poller = select.poll()
+                poller.register(sock, select.POLLIN)
+                poller.poll(250)
+        return data
+
     def http_request(self, method, url, headers=None, verify=True, ca_file=None):
         """Perform an HTTP/1.0 request. Returns (status_code, body_bytes) or (None, None)."""
         scheme, host, port, path = _parse_url(url)
@@ -296,11 +316,11 @@ class PiKVMClient:
                 for k, v in headers.items():
                     req.append("%s: %s" % (k, v))
             sock.write(("\r\n".join(req) + "\r\n\r\n").encode("utf-8"))
+            sock.setblocking(False)
 
             chunks = []
             while True:
-                _feed(self.wdt_cb)
-                chunk = sock.read(1024)
+                chunk = self._read(sock, 1024)
                 if not chunk:
                     break
                 chunks.append(chunk)
@@ -341,12 +361,12 @@ class PiKVMClient:
                 "Connection: close\r\n\r\n"
             ) % (path, host, self.version)
             sock.write(req.encode("utf-8"))
+            sock.setblocking(False)
 
             # Read headers first
             buf = b""
             while b"\r\n\r\n" not in buf:
-                _feed(self.wdt_cb)
-                chunk = sock.read(512)
+                chunk = self._read(sock, 512)
                 if not chunk:
                     return False
                 buf += chunk
@@ -368,8 +388,7 @@ class PiKVMClient:
                     f.write(body_start)
                     h.update(body_start)
                 while True:
-                    _feed(self.wdt_cb)
-                    chunk = sock.read(1024)
+                    chunk = self._read(sock, 1024)
                     if not chunk:
                         break
                     f.write(chunk)
