@@ -61,6 +61,12 @@ def _feed(wdt_cb):
         wdt_cb()
 
 
+def _wait(sock, event):
+    poller = select.poll()
+    poller.register(sock, event)
+    return poller.poll(250)
+
+
 def _parse_url(url):
     """Parse http(s)://host[:port]/path into (scheme, host, port, path)."""
     if url.startswith("https://"):
@@ -189,19 +195,17 @@ class PiKVMClient:
             self.wlan.disconnect()
         except Exception:
             pass
+        static_ip = getattr(self.config, "STATIC_IP", None)
+        gateway = getattr(self.config, "GATEWAY", None)
+        dns = getattr(self.config, "DNS", gateway)
+        if static_ip and gateway and dns:
+            # Set before connecting: isconnected() stays False until the board has an address.
+            self.wlan.ifconfig((static_ip, getattr(self.config, "SUBNET", "255.255.255.0"), gateway, dns))
         self.wlan.connect(self.config.WIFI_SSID, self.config.WIFI_PASSWORD)
 
         for _ in range(max_attempts):
             _feed(self.wdt_cb)
             if self.wlan.isconnected():
-                static_ip = getattr(self.config, "STATIC_IP", None)
-                if static_ip:
-                    subnet = getattr(self.config, "SUBNET", "255.255.255.0")
-                    gateway = getattr(self.config, "GATEWAY", None)
-                    dns = getattr(self.config, "DNS", gateway)
-                    if gateway and dns:
-                        self.wlan.ifconfig((static_ip, subnet, gateway, dns))
-                        time.sleep_ms(200)
                 print("[WIFI] Connected:", self.wlan.ifconfig())
                 return True
             time.sleep_ms(500)
@@ -241,38 +245,50 @@ class PiKVMClient:
         except OSError as e:
             if e.errno != errno.EINPROGRESS:
                 raise
-            poller = select.poll()
-            poller.register(sock, select.POLLOUT)
             start = time.ticks_ms()
             events = None
             while not events:
                 if time.ticks_diff(time.ticks_ms(), start) >= CONNECT_TIMEOUT_MS:
                     raise OSError(errno.ETIMEDOUT)
                 _feed(self.wdt_cb)
-                events = poller.poll(250)
+                events = _wait(sock, select.POLLOUT)
             if events[0][1] != select.POLLOUT:
                 raise OSError(errno.ECONNREFUSED)
-        sock.setblocking(True)
 
-    def _open_socket(self, scheme, host, port, verify, ca_file):
+    def _send(self, sock, data):
+        """Write all data. On a TLS socket the first write does the handshake."""
+        start = time.ticks_ms()
+        while data:
+            _feed(self.wdt_cb)
+            sent = sock.write(data)
+            if sent:
+                data = data[sent:]
+            elif time.ticks_diff(time.ticks_ms(), start) >= RESPONSE_TIMEOUT_MS:
+                raise OSError(errno.ETIMEDOUT)
+            else:
+                _wait(sock, select.POLLOUT)
+
+    def _open_socket(self, scheme, host, port, verify, ca_file, request):
+        """Connect and send the request. The socket never blocks, so a silent server cannot outlast the watchdog."""
         gc.collect()
         _feed(self.wdt_cb)
         addr = socket.getaddrinfo(host, port)[0][-1]
-        raw_sock = socket.socket()
+        sock = raw_sock = socket.socket()
         try:
             self._connect(raw_sock, addr)
             _feed(self.wdt_cb)
             if scheme == "https":
                 ctx = _load_ssl_context(verify, ca_file)
-                sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-                sock.setblocking(True)
-                return sock
-            return raw_sock
+                sock = ctx.wrap_socket(raw_sock, server_hostname=host, do_handshake_on_connect=False)
+            self._send(sock, request)
+            return sock
         except Exception:
-            try:
-                raw_sock.close()
-            except Exception:
-                pass
+            # After a failed handshake the TLS socket no longer closes the one below it.
+            for opened in (sock, raw_sock):
+                try:
+                    opened.close()
+                except Exception:
+                    pass
             gc.collect()
             raise
 
@@ -290,9 +306,7 @@ class PiKVMClient:
             elif time.ticks_diff(time.ticks_ms(), start) >= RESPONSE_TIMEOUT_MS:
                 raise OSError(errno.ETIMEDOUT)
             else:
-                poller = select.poll()
-                poller.register(sock, select.POLLIN)
-                poller.poll(250)
+                _wait(sock, select.POLLIN)
         return data
 
     def http_request(self, method, url, headers=None, verify=True, ca_file=None):
@@ -305,7 +319,6 @@ class PiKVMClient:
 
         sock = None
         try:
-            sock = self._open_socket(scheme, host, port, verify, ca_file)
             req = [
                 "%s %s HTTP/1.0" % (method, path),
                 "Host: %s" % host,
@@ -315,8 +328,8 @@ class PiKVMClient:
             if headers:
                 for k, v in headers.items():
                     req.append("%s: %s" % (k, v))
-            sock.write(("\r\n".join(req) + "\r\n\r\n").encode("utf-8"))
-            sock.setblocking(False)
+            request = ("\r\n".join(req) + "\r\n\r\n").encode("utf-8")
+            sock = self._open_socket(scheme, host, port, verify, ca_file, request)
 
             chunks = []
             while True:
@@ -353,15 +366,13 @@ class PiKVMClient:
 
         sock = None
         try:
-            sock = self._open_socket(scheme, host, port, verify, ca_file)
             req = (
                 "GET %s HTTP/1.0\r\n"
                 "Host: %s\r\n"
                 "User-Agent: pikvm-pico/%s\r\n"
                 "Connection: close\r\n\r\n"
             ) % (path, host, self.version)
-            sock.write(req.encode("utf-8"))
-            sock.setblocking(False)
+            sock = self._open_socket(scheme, host, port, verify, ca_file, req.encode("utf-8"))
 
             # Read headers first
             buf = b""
