@@ -98,21 +98,41 @@ class SlowSocket:
 
     def __init__(self, clock, pieces):
         self.clock, self.pieces, self.buffer = clock, list(pieces), b""
-        self.blocking, self.closed, self.next_at = True, False, 2000
-
-    def setblocking(self, flag):
-        self.blocking = flag
-
-    def write(self, data):
-        assert self.blocking, "a non-blocking write can send half a request"
+        self.closed, self.next_at = False, 2000
 
     def read(self, size):
-        assert not self.blocking, "a blocking read waits for a silent server"
         while self.pieces and self.pieces[0] is not None and self.clock.ms >= self.next_at:
             self.buffer += self.pieces.pop(0)
             self.next_at += 2000
         data, self.buffer = self.buffer[:size], self.buffer[size:]
         return data or (None if self.pieces else b"")
+
+    def close(self):
+        self.closed = True
+
+
+class HandshakeSocket:
+    """TLS as MicroPython does it: write() returns None until the handshake is done. ready=None: the server is silent."""
+
+    def __init__(self, clock, ready):
+        self.clock, self.ready, self.closed = clock, ready, False
+        self.received, self.answer = b"", b"HTTP/1.0 200 OK\r\n\r\nbody"
+
+    def wrap_socket(self, _raw, server_hostname, do_handshake_on_connect=True):
+        self.hostname = server_hostname
+        if do_handshake_on_connect:
+            self.clock.wait(60000 if self.ready is None else self.ready)
+        return self
+
+    def write(self, data):
+        if self.ready is None or self.clock.ms < self.ready:
+            return None
+        self.received += data[:30]
+        return len(data[:30])
+
+    def read(self, size):
+        data, self.answer = self.answer[:size], self.answer[size:]
+        return data
 
     def close(self):
         self.closed = True
@@ -208,6 +228,66 @@ class NetworkTest(unittest.TestCase):
                     self.assertLess(self.clock.longest, 1000, "the watchdog was not fed")
                     self.assertLessEqual(self.clock.ms, took + 2000)
 
+    def test_a_server_that_goes_silent_in_the_handshake_is_given_up(self):
+        poller = mock.Mock(poll=self.clock.wait)
+        for ready, answer in ((None, (None, None)), (6000, (200, b"body"))):
+            with self.subTest(ready=ready):
+                self.clock.ms = self.clock.fed_at = self.clock.longest = 0
+                tls, raw = HandshakeSocket(self.clock, ready), mock.Mock()
+                with (
+                    mock.patch.object(pikvm_client.socket, "socket", lambda: raw),
+                    mock.patch.object(pikvm_client.socket, "getaddrinfo", lambda *a: [(0, 0, 0, "", None)]),
+                    mock.patch.object(pikvm_client.select, "poll", lambda: poller),
+                    mock.patch.object(pikvm_client, "_load_ssl_context", lambda *a: tls),
+                ):
+                    self.assertEqual(self.client().http_request("GET", "https://pikvm.invalid/x"), answer)
+                self.clock.feed()
+                self.assertLess(self.clock.longest, 1000, "the watchdog was not fed")
+                self.assertEqual(self.clock.ms, 8000 if ready is None else 6000)
+                self.assertTrue(tls.closed)
+                self.assertEqual(tls.hostname, "pikvm.invalid")
+                if ready is None:
+                    raw.close.assert_called_with()
+                else:
+                    self.assertTrue(tls.received.startswith(b"GET /x HTTP/1.0\r\nHost: pikvm.invalid\r\n"))
+                    self.assertTrue(tls.received.endswith(b"Connection: close\r\n\r\n"))
+
+    def test_a_static_address_needs_no_dhcp_server(self):
+        class Wlan:
+            """The Pico W counts as connected once it has joined the WiFi and has an address."""
+
+            joined, address = False, None
+
+            def ifconfig(self, address=None):
+                self.address = address or self.address
+                return self.address
+
+            def connect(self, _ssid, _password):
+                self.joined = True
+
+            def isconnected(self):
+                return self.joined and self.address is not None
+
+            def active(self, _on):
+                pass
+
+            def disconnect(self):
+                self.joined = False
+
+        wifi = {"WIFI_SSID": "s", "WIFI_PASSWORD": "p"}
+        static = {"STATIC_IP": "192.0.2.5", "SUBNET": "255.255.255.128", "GATEWAY": "192.0.2.1", "DNS": "192.0.2.2"}
+        for config, address in (
+            (static, ("192.0.2.5", "255.255.255.128", "192.0.2.1", "192.0.2.2")),
+            ({"STATIC_IP": "192.0.2.5", "GATEWAY": "192.0.2.1"}, ("192.0.2.5", "255.255.255.0", "192.0.2.1", "192.0.2.1")),
+            ({**static, "STATIC_IP": None}, None),
+            ({"STATIC_IP": "192.0.2.5"}, None),
+        ):
+            with self.subTest(config=config):
+                client = self.client(**wifi, **config)
+                client.wlan = Wlan()
+                self.assertIs(client.ensure_wifi(), address is not None)
+                self.assertEqual(client.wlan.address, address)
+
     def test_connect_to_real_sockets(self):
         with socket.socket() as server:
             server.bind(("127.0.0.1", 0))
@@ -215,7 +295,7 @@ class NetworkTest(unittest.TestCase):
             address = server.getsockname()
             with socket.socket() as sock:
                 self.client()._connect(sock, address)
-                self.assertTrue(sock.getblocking(), "TLS needs a blocking socket")
+                self.assertFalse(sock.getblocking(), "a silent server would block the handshake")
                 self.assertEqual(sock.getpeername(), address)
         with socket.socket() as sock, self.assertRaises(OSError):
             self.client()._connect(sock, address)
