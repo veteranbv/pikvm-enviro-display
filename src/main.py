@@ -123,6 +123,16 @@ def animate_change():
         time.sleep_ms(50)
 
 
+def _wifi_connected(client):
+    wlan = getattr(client, "wlan", None)
+    if wlan is None:
+        return False
+    try:
+        return bool(wlan.isconnected())
+    except OSError:
+        return False
+
+
 def startup(wdt_factory, client_factory, sleep):
     render_status("CONNECTING", "v" + VERSION, ok=True)
     wdt = wdt_factory(timeout=8000) if getattr(config, "ENABLE_WATCHDOG", True) else None
@@ -132,9 +142,17 @@ def startup(wdt_factory, client_factory, sleep):
             wdt.feed()
 
     client = client_factory(config, VERSION, feed_wdt)
-    while not client.ensure_wifi():
+    while True:
+        feed_wdt()
+        try:
+            if client.ensure_wifi():
+                break
+        except OSError as e:
+            print("[WIFI] Startup error:", e)
         render_status("NO WIFI", "RETRYING", ok=False)
-        sleep(5)
+        for _ in range(5):
+            feed_wdt()
+            sleep(1)
     render_status("SYNC TIME", "NTP", ok=True)
     client.sync_ntp(force=True)
     try:
@@ -176,7 +194,7 @@ def main():
                 online = port is not None
 
                 if not online:
-                    state = ("OFFLINE", "PIKVM") if client.wlan.isconnected() else ("NO WIFI", "RETRYING")
+                    state = ("OFFLINE", "PIKVM") if _wifi_connected(client) else ("NO WIFI", "RETRYING")
                     if state != last_state:
                         render_status(*state, ok=False)
                         last_state = state

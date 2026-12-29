@@ -13,7 +13,7 @@ PIKVM_PASS = "your-password"
 TOTAL_PORTS = 8                  # Auto-detected from PiKVM /api/switch once connected
 POLL_INTERVAL_MS = 2000
 
-# TLS Verification (recommended)
+# TLS Verification (required for PiKVM Basic Auth)
 # Convert your PEM root CA to DER: openssl x509 -in root-ca.pem -outform DER -out ca_pikvm.der
 PIKVM_TLS_VERIFY = True
 PIKVM_CA_FILE = "ca_pikvm.der"
