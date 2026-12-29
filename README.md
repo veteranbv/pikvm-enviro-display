@@ -209,7 +209,7 @@ v2.0 requires **Pimoroni MicroPython v1.25.0 or later** and splits the firmware 
    mpremote cp ca_pikvm.der :ca_pikvm.der
    ```
 2. For HTTPS OTA / Remote Config / Uptime Kuma push (e.g., Let's Encrypt / GitHub), copy `ISRG Root X1` DER as `:ca_public.der`.
-3. Set `PIKVM_HOST` in `src/config.py` to the DNS hostname on your PiKVM certificate, with `PIKVM_TLS_VERIFY = True`.
+3. Set `PIKVM_HOST` in `src/config.py` to the DNS hostname on your PiKVM certificate, with `PIKVM_TLS_VERIFY = True`. Authenticated PiKVM requests fail closed if TLS verification is disabled, the CA file is missing or empty, or the RTC has not synced via NTP.
 
 ### Remote Config & Pull-Based OTA
 
